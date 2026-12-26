@@ -553,6 +553,7 @@ async fn emit_anthropic_finish(
     thinking_idx: &mut Option<usize>,
     open_text_idx: &mut Option<usize>,
     has_tool_calls: bool,
+    output_tokens: u64,
 ) {
     let _ = close_anthropic_thinking_block(tx, thinking_idx).await;
     if let Some(ti) = open_text_idx.take() {
@@ -563,7 +564,7 @@ async fn emit_anthropic_finish(
     let msg_delta = json!({
         "type": "message_delta",
         "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
-        "usage": { "output_tokens": 0 }
+        "usage": { "output_tokens": output_tokens }
     });
     let _ = tx.send(Ok(anthropic_sse_bytes("message_delta", &msg_delta))).await;
     let _ = tx.send(Ok(anthropic_sse_bytes("message_stop", &json!({ "type": "message_stop" })))).await;
@@ -809,7 +810,7 @@ async fn run_gated_anthropic_stream(
                 &mut et,
             )
             .await;
-            emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false).await;
+            emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
             return;
         }
     };
@@ -885,12 +886,12 @@ async fn run_gated_anthropic_stream(
                     Ok(r) => {
                         let status = r.status();
                         warn!("anthropic soft pivot /v1/completions returned {status}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
                         return;
                     }
                     Err(e) => {
                         warn!("anthropic soft pivot /v1/completions failed: {e}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
                         return;
                     }
                 };
@@ -1003,7 +1004,7 @@ async fn run_gated_anthropic_stream(
                     &mut escaped_tool_calls,
                 )
                 .await;
-                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty()).await;
+                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty(), generated_tokens).await;
                 break;
             }
             GateDecision::HardEscape {
@@ -1039,6 +1040,7 @@ async fn run_gated_anthropic_stream(
                     &gate.accumulated_reasoning,
                     &state.config.escape_text,
                 );
+                generated_tokens += estimate_delta_tokens(&state.config.escape_text);
                 let comp_body = build_completion_body(
                     &model,
                     &continuation_prompt,
@@ -1060,12 +1062,12 @@ async fn run_gated_anthropic_stream(
                     Ok(r) => {
                         let status = r.status();
                         warn!("anthropic continuation /v1/completions returned {status}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
                         return;
                     }
                     Err(e) => {
                         warn!("anthropic continuation /v1/completions failed: {e}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
                         return;
                     }
                 };
@@ -1098,6 +1100,7 @@ async fn run_gated_anthropic_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        generated_tokens += estimate_delta_tokens(piece);
                         let events = parser.push(piece);
                         if !emit_anthropic_parsed_events(
                             events,
@@ -1123,7 +1126,7 @@ async fn run_gated_anthropic_stream(
                     &mut escaped_tool_calls,
                 )
                 .await;
-                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty()).await;
+                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty(), generated_tokens).await;
                 break;
             }
         }
@@ -1332,6 +1335,7 @@ mod tests {
         assert!(raw_sse.contains("\"type\":\"tool_use\""));
         assert!(raw_sse.contains("\"name\":\"Read\""));
         assert!(raw_sse.contains("\"stop_reason\":\"tool_use\""));
+        assert!(!raw_sse.contains("\"output_tokens\":0"), "hard escape must report non-zero output_tokens: {raw_sse}");
         assert!(raw_sse.contains("event: message_stop"));
 
         let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
