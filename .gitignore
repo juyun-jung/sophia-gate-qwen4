@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local logs, traces, and private benchmark scripts
+*.log
+*.jsonl
+.env
+scripts/bench_budget_hits_sophia.py
+
+# macOS
+.DS_Store

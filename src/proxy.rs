@@ -1,0 +1,1956 @@
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, post};
+use axum::Router;
+use bytes::Bytes;
+use futures::StreamExt;
+use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tracing::{debug, info, warn};
+
+use crate::config::Config;
+use crate::embedder::Embedder;
+use crate::gate::{GateDecision, GateOptions, TriggerReason, TwoStageGate};
+use crate::logger::{
+    append_hard_pairs, append_trace, live_emit, InterventionEvent, LoggedToolCall, TraceRecord,
+};
+use crate::tool_parser::{ParsedEvent, ToolCallStreamParser};
+use crate::verifier::LoopVerifier;
+
+#[derive(Debug, Clone)]
+pub struct LastRequestMeta {
+    pub timestamp_ms: u64,
+    pub prompt_hash: u64,
+    pub had_intervention: bool,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub embedder: Arc<dyn Embedder>,
+    pub verifier: Option<Arc<dyn LoopVerifier>>,
+    pub client: reqwest::Client,
+    pub live_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    pub last_req: Arc<std::sync::Mutex<Option<LastRequestMeta>>>,
+}
+
+/// FNV-1a 64-bit hash over the last user message JSON (zero extra deps).
+pub(crate) fn hash_last_user_prompt(messages: &Value) -> u64 {
+    let payload = messages
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .rev()
+                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        })
+        .map(|m| m.to_string())
+        .unwrap_or_default();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in payload.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub(crate) fn compute_implicit_feedback(
+    last_req: &std::sync::Mutex<Option<LastRequestMeta>>,
+    prompt_hash: u64,
+    client_aborted: bool,
+    had_intervention: bool,
+) -> &'static str {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut guard = match last_req.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let label = if client_aborted {
+        "client_aborted"
+    } else if let Some(prev) = guard.as_ref() {
+        if prev.had_intervention
+            && prev.prompt_hash == prompt_hash
+            && now_ms.saturating_sub(prev.timestamp_ms) <= 45_000
+        {
+            "rapid_retry_after_intervention"
+        } else if had_intervention {
+            "completed_after_intervention"
+        } else {
+            "ok"
+        }
+    } else if had_intervention {
+        "completed_after_intervention"
+    } else {
+        "ok"
+    };
+    *guard = Some(LastRequestMeta {
+        timestamp_ms: now_ms,
+        prompt_hash,
+        had_intervention,
+    });
+    label
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/messages", post(crate::anthropic::handle_messages))
+        .fallback(any(handle_passthrough))
+        .with_state(state)
+}
+
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+            | "content-length"
+    )
+}
+
+pub(crate) fn forward_request_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+    for (k, v) in headers.iter() {
+        if !is_hop_by_hop(k.as_str()) {
+            out.append(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn forward_response_headers(headers: &reqwest::header::HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (k, v) in headers.iter() {
+        if !is_hop_by_hop(k.as_str()) {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_str().as_bytes()),
+                HeaderValue::from_bytes(v.as_bytes()),
+            ) {
+                out.append(name, val);
+            }
+        }
+    }
+    out
+}
+
+/// Estimate a sensible thinking_token_budget when the client omits one.
+fn estimate_thinking_budget(body: &Value) -> u64 {
+    let has_tools = body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+
+    let last_user_text = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .and_then(|msgs| {
+            msgs.iter().rev().find_map(|m| {
+                if m.get("role").and_then(|r| r.as_str()) == Some("user") {
+                    match m.get("content") {
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(Value::Array(parts)) => {
+                            let joined = parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            Some(joined)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
+
+    let char_len = last_user_text.chars().count();
+    let lower = last_user_text.to_ascii_lowercase();
+    const COMPLEX_KW: &[&str] = &[
+        "```",
+        "proof",
+        "prove",
+        "algorithm",
+        "debug",
+        "refactor",
+        "benchmark",
+        "architecture",
+        "증명",
+        "최적화",
+        "디버깅",
+        "구현",
+        "아키텍처",
+        "리팩토링",
+    ];
+    let is_complex = char_len > 800 || COMPLEX_KW.iter().any(|kw| lower.contains(kw));
+
+    if is_complex {
+        24576
+    } else if has_tools {
+        12288
+    } else if char_len <= 200 {
+        4096
+    } else {
+        8192
+    }
+}
+
+async fn handle_passthrough(State(state): State<AppState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let url = format!("{}{}", state.config.upstream.trim_end_matches('/'), path_and_query);
+
+    let body_bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("failed reading body: {e}")).into_response();
+        }
+    };
+
+    let req_builder = state
+        .client
+        .request(parts.method, &url)
+        .headers(forward_request_headers(&parts.headers))
+        .body(body_bytes);
+
+    match req_builder.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let resp_headers = forward_response_headers(resp.headers());
+            let stream = resp.bytes_stream();
+            let mut axum_resp = Response::new(Body::from_stream(stream));
+            *axum_resp.status_mut() = status;
+            *axum_resp.headers_mut() = resp_headers;
+            axum_resp
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("upstream request failed ({url}): {e}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut parsed_body: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")).into_response();
+        }
+    };
+
+    // Item 6: Dynamic thinking_token_budget injection when client omits it
+    let mut dynamic_budget: Option<u64> = None;
+    let out_body: Bytes = if state.config.dynamic_budget_enabled()
+        && parsed_body.get("thinking_token_budget").is_none()
+    {
+        let est = estimate_thinking_budget(&parsed_body);
+        if let Some(obj) = parsed_body.as_object_mut() {
+            obj.insert("thinking_token_budget".to_string(), json!(est));
+            dynamic_budget = Some(est);
+            Bytes::from(serde_json::to_vec(&parsed_body).unwrap_or_else(|_| body.to_vec()))
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+
+    let is_stream = parsed_body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let upstream_url = format!(
+        "{}/v1/chat/completions",
+        state.config.upstream.trim_end_matches('/')
+    );
+    let mut fwd_headers = forward_request_headers(&headers);
+    fwd_headers.remove(reqwest::header::CONTENT_TYPE);
+
+    if !is_stream {
+        return match state
+            .client
+            .post(&upstream_url)
+            .headers(fwd_headers)
+            .header("content-type", "application/json")
+            .body(out_body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let resp_headers = forward_response_headers(resp.headers());
+                let mut axum_resp = Response::new(Body::from_stream(resp.bytes_stream()));
+                *axum_resp.status_mut() = status;
+                *axum_resp.headers_mut() = resp_headers;
+                axum_resp
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response(),
+        };
+    }
+
+    let upstream_resp = match state
+        .client
+        .post(&upstream_url)
+        .headers(fwd_headers.clone())
+        .header("content-type", "application/json")
+        .body(out_body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response();
+        }
+    };
+
+    if !upstream_resp.status().is_success() {
+        let status = upstream_resp.status();
+        let resp_headers = forward_response_headers(upstream_resp.headers());
+        let mut axum_resp = Response::new(Body::from_stream(upstream_resp.bytes_stream()));
+        *axum_resp.status_mut() = status;
+        *axum_resp.headers_mut() = resp_headers;
+        return axum_resp;
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+    tokio::spawn(run_gated_stream(
+        state,
+        fwd_headers,
+        parsed_body,
+        dynamic_budget,
+        upstream_resp,
+        tx,
+    ));
+
+    let stream = ReceiverStream::new(rx);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+fn sse_data_bytes(payload: &str) -> Bytes {
+    Bytes::from(format!("data: {payload}\n\n"))
+}
+
+fn make_chunk_json(id: &str, created: u64, model: &str, delta: Value, finish_reason: Value) -> String {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason
+        }]
+    })
+    .to_string()
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Extract SSE `data: ...` lines from an incrementally filled buffer.
+pub(crate) fn drain_sse_events(buffer: &mut String) -> Vec<String> {
+    let mut events = Vec::new();
+    while let Some(pos) = buffer.find("\n\n") {
+        let raw_event = buffer[..pos].to_string();
+        buffer.drain(..pos + 2);
+        let mut data_lines = Vec::new();
+        for line in raw_event.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start());
+            }
+        }
+        if !data_lines.is_empty() {
+            events.push(data_lines.join("\n"));
+        }
+    }
+    events
+}
+
+/// Incremental splitter for `</think>` across chunk boundaries.
+pub(crate) struct ThinkEndSplitter {
+    buf: String,
+    closed: bool,
+}
+
+impl ThinkEndSplitter {
+    const TAG: &'static str = "</think>";
+
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: String::new(),
+            closed: false,
+        }
+    }
+
+    /// Returns `(reasoning_part, post_think_part)`.
+    pub(crate) fn push(&mut self, piece: &str) -> (String, String) {
+        if self.closed {
+            return (String::new(), piece.to_string());
+        }
+        self.buf.push_str(piece);
+        if let Some(idx) = self.buf.find(Self::TAG) {
+            let before = self.buf[..idx].to_string();
+            let after = self.buf[idx + Self::TAG.len()..].to_string();
+            self.buf.clear();
+            self.closed = true;
+            return (before, after);
+        }
+
+        // Hold back only a trailing suffix that could be a partial `</think>`.
+        let max_hold = Self::TAG.len() - 1;
+        let mut hold = 0usize;
+        let tail_start = self.buf.len().saturating_sub(max_hold);
+        for (bi, _) in self.buf.char_indices() {
+            if bi < tail_start {
+                continue;
+            }
+            if Self::TAG.starts_with(&self.buf[bi..]) {
+                hold = self.buf.len() - bi;
+                break;
+            }
+        }
+        let emit_len = self.buf.len() - hold;
+        let emit = self.buf[..emit_len].to_string();
+        self.buf.drain(..emit_len);
+        (emit, String::new())
+    }
+
+    pub(crate) fn flush(&mut self) -> (String, String) {
+        if self.closed {
+            return (String::new(), String::new());
+        }
+        let rem = std::mem::take(&mut self.buf);
+        (rem, String::new())
+    }
+}
+
+pub(crate) fn reason_to_event(
+    kind: &str,
+    reason: &TriggerReason,
+    trigger_char_offset: usize,
+    injected_text: String,
+) -> InterventionEvent {
+    match reason {
+        TriggerReason::SemanticLoop {
+            similarity,
+            streak,
+            matched_block,
+            trigger_marker,
+        } => InterventionEvent {
+            kind: kind.to_string(),
+            reason: reason.kind_str().to_string(),
+            trigger_char_offset,
+            trigger_marker: trigger_marker.clone(),
+            similarity: Some(*similarity),
+            streak: *streak,
+            matched_block: Some(*matched_block),
+            converged_answer: None,
+            verifier_prob: None,
+            injected_text,
+        },
+        TriggerReason::AnswerConvergence {
+            answer,
+            streak,
+            trigger_marker,
+        } => InterventionEvent {
+            kind: kind.to_string(),
+            reason: reason.kind_str().to_string(),
+            trigger_char_offset,
+            trigger_marker: trigger_marker.clone(),
+            similarity: None,
+            streak: *streak,
+            matched_block: None,
+            converged_answer: Some(answer.clone()),
+            verifier_prob: None,
+            injected_text,
+        },
+        TriggerReason::VerifierLoop {
+            similarity,
+            revisit,
+            verifier_prob,
+            hits,
+            matched_block,
+            trigger_marker,
+            ..
+        } => InterventionEvent {
+            kind: kind.to_string(),
+            reason: reason.kind_str().to_string(),
+            trigger_char_offset,
+            trigger_marker: trigger_marker.clone(),
+            similarity: Some(*similarity),
+            streak: (*hits).max(*revisit),
+            matched_block: Some(*matched_block),
+            converged_answer: None,
+            verifier_prob: Some(*verifier_prob),
+            injected_text,
+        },
+        TriggerReason::ThinkingBudgetExhausted { .. } => InterventionEvent {
+            kind: kind.to_string(),
+            reason: reason.kind_str().to_string(),
+            trigger_char_offset,
+            trigger_marker: None,
+            similarity: None,
+            streak: 0,
+            matched_block: None,
+            converged_answer: None,
+            verifier_prob: None,
+            injected_text,
+        },
+    }
+}
+
+pub(crate) fn format_reason_brief(reason: &TriggerReason) -> String {
+    match reason {
+        TriggerReason::SemanticLoop {
+            similarity,
+            streak,
+            matched_block,
+            ..
+        } => format!("sim={similarity:.3}, streak={streak}, matched_block={matched_block}"),
+        TriggerReason::AnswerConvergence { answer, streak, .. } => {
+            format!("answer_converged='{answer}', streak={streak}")
+        }
+        TriggerReason::VerifierLoop {
+            similarity,
+            revisit,
+            verifier_prob,
+            hits,
+            matched_block,
+            safety_net,
+            ..
+        } => {
+            let tag = if *safety_net { "safetynet" } else { "verifier" };
+            format!("{tag} p={verifier_prob:.3}, hits={hits}, rev={revisit}, sim={similarity:.3}, matched_block={matched_block}")
+        }
+        TriggerReason::ThinkingBudgetExhausted {
+            tokens_used,
+            budget,
+        } => format!("thinking_budget={tokens_used}/{budget}"),
+    }
+}
+
+/// Conservative streaming token estimator for budget enforcement:
+/// 0 for empty strings, otherwise `ceil(chars / 4)` with a minimum of 1 token per non-empty SSE delta.
+#[inline]
+pub(crate) fn estimate_delta_tokens(piece: &str) -> u64 {
+    if piece.is_empty() {
+        0
+    } else {
+        ((piece.chars().count() as u64).div_ceil(4)).max(1)
+    }
+}
+
+pub(crate) fn build_completion_body(
+    model: &str,
+    prompt: &str,
+    request_body: &Value,
+    default_max_tokens: u64,
+    presence_penalty_floor: Option<f32>,
+    tokens_already_generated: u64,
+) -> Value {
+    let mut comp_body = Map::new();
+    comp_body.insert("model".to_string(), json!(model));
+    comp_body.insert("prompt".to_string(), json!(prompt));
+    comp_body.insert("stream".to_string(), json!(true));
+    let orig_max = request_body
+        .get("max_tokens")
+        .or_else(|| request_body.get("max_completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_max_tokens);
+    let rem_max = orig_max
+        .saturating_sub(tokens_already_generated)
+        .max(64)
+        .min(orig_max);
+    comp_body.insert("max_tokens".to_string(), json!(rem_max));
+
+    for key in [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "repetition_penalty",
+        "frequency_penalty",
+        "presence_penalty",
+        "seed",
+        "cache_salt",
+    ] {
+        if let Some(val) = request_body.get(key) {
+            if !val.is_null() {
+                comp_body.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+
+    if let Some(floor) = presence_penalty_floor {
+        if floor > 0.0 {
+            let current = comp_body
+                .get("presence_penalty")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            if floor > current {
+                comp_body.insert("presence_penalty".to_string(), json!(floor));
+            }
+        }
+    }
+
+    Value::Object(comp_body)
+}
+
+pub(crate) fn build_continuation_prompt(rendered_prompt: &str, accumulated_reasoning: &str, tail: &str) -> String {
+    let mut prompt = rendered_prompt.to_string();
+    if !prompt.ends_with("<think>") && !prompt.ends_with("<think>\n") {
+        prompt.push_str("<think>\n");
+    }
+    prompt.push_str(accumulated_reasoning);
+    if !prompt.ends_with('\n') && !tail.starts_with('\n') {
+        prompt.push('\n');
+    }
+    prompt.push_str(tail);
+    prompt
+}
+
+async fn run_gated_stream(
+    state: AppState,
+    fwd_headers: reqwest::header::HeaderMap,
+    request_body: Value,
+    dynamic_budget: Option<u64>,
+    upstream_resp: reqwest::Response,
+    tx: mpsc::Sender<Result<Bytes, Infallible>>,
+) {
+    let model = request_body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let messages = request_body
+        .get("messages")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(vec![]));
+    let tools = request_body
+        .get("tools")
+        .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+        .cloned();
+
+    let mut gate = TwoStageGate::new(GateOptions::from_config(&state.config));
+
+    let mut chunk_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
+    let mut created = now_unix_secs();
+    let mut inline_think_open = false;
+    let mut sse_buf = String::new();
+    let mut byte_stream = upstream_resp.bytes_stream();
+    let mut interventions: Vec<InterventionEvent> = Vec::new();
+    let mut pending_decision: Option<GateDecision> = None;
+    let mut live_header_sent = false;
+    let thinking_budget: Option<u64> = request_body
+        .get("thinking_token_budget")
+        .and_then(|v| v.as_u64())
+        .or(dynamic_budget);
+    let mut generated_tokens: u64 = 0;
+    let mut reasoning_tokens: u64 = 0;
+
+    'outer: while let Some(item) = byte_stream.next().await {
+        let bytes = match item {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("upstream SSE stream read error: {e}");
+                break;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains('\r') {
+            sse_buf.push_str(&text.replace("\r\n", "\n"));
+        } else {
+            sse_buf.push_str(&text);
+        }
+
+        for data in drain_sse_events(&mut sse_buf) {
+            if data.trim() == "[DONE]" {
+                let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                break 'outer;
+            }
+
+            let Ok(chunk_json) = serde_json::from_str::<Value>(&data) else {
+                if tx.send(Ok(sse_data_bytes(&data))).await.is_err() {
+                    return;
+                }
+                continue;
+            };
+
+            if let Some(id) = chunk_json.get("id").and_then(|v| v.as_str()) {
+                chunk_id = id.to_string();
+            }
+            if let Some(ts) = chunk_json.get("created").and_then(|v| v.as_u64()) {
+                created = ts;
+            }
+
+            let delta = chunk_json
+                .pointer("/choices/0/delta")
+                .cloned()
+                .unwrap_or(Value::Null);
+
+            if tx.send(Ok(sse_data_bytes(&data))).await.is_err() {
+                debug!("client disconnected mid-stream");
+                return;
+            }
+
+            if let Some(comp_tok) = chunk_json
+                .pointer("/usage/completion_tokens")
+                .and_then(|v| v.as_u64())
+            {
+                if comp_tok > generated_tokens {
+                    generated_tokens = comp_tok;
+                }
+            }
+
+            let mut reasoning_piece: Option<String> = delta
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            if reasoning_piece.is_none() {
+                if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                    if let Some(idx) = content.find("<think>") {
+                        inline_think_open = true;
+                        let after = &content[idx + "<think>".len()..];
+                        if let Some(end) = after.find("</think>") {
+                            inline_think_open = false;
+                            reasoning_piece = Some(after[..end].to_string());
+                        } else {
+                            reasoning_piece = Some(after.to_string());
+                        }
+                    } else if inline_think_open {
+                        if let Some(end) = content.find("</think>") {
+                            inline_think_open = false;
+                            reasoning_piece = Some(content[..end].to_string());
+                        } else {
+                            reasoning_piece = Some(content.to_string());
+                        }
+                    } else if !content.is_empty() {
+                        generated_tokens += estimate_delta_tokens(content);
+                    }
+                }
+            }
+
+            if let Some(piece) = reasoning_piece {
+                let dt = estimate_delta_tokens(&piece);
+                reasoning_tokens += dt;
+                generated_tokens += dt;
+                if !live_header_sent {
+                    live_header_sent = true;
+                    let ts = chrono::Local::now().format("%H:%M:%S");
+                    live_emit(&state.live_tx, &format!("\n\n=== [{ts}] {model} (openai) ===\n"));
+                }
+                live_emit(&state.live_tx, &piece);
+                let decision = gate.push_reasoning_with_verifier(
+                    &piece,
+                    state.embedder.as_ref(),
+                    state.verifier.as_deref(),
+                );
+                if !matches!(decision, GateDecision::Continue) {
+                    pending_decision = Some(decision);
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    drop(byte_stream);
+
+    // No intervention triggered on initial stream
+    if pending_decision.is_none() {
+        let should_log_hard = state.config.log_uncertain;
+        let should_log_trace = state.config.log_all && !gate.accumulated_reasoning.is_empty();
+        if should_log_hard || should_log_trace {
+            let prompt_hash = hash_last_user_prompt(&messages);
+            let had_intervention = gate.triggered || gate.pivots_used > 0;
+            let feedback = compute_implicit_feedback(
+                &state.last_req,
+                prompt_hash,
+                tx.is_closed(),
+                had_intervention,
+            );
+            if should_log_hard {
+                let sid = uuid::Uuid::new_v4().to_string();
+                let pairs = gate.take_hard_pairs_for_log(&sid, &model, Some(feedback));
+                if let Err(e) = append_hard_pairs(&state.config.hard_pairs_path, &pairs).await {
+                    warn!("failed to append hard pairs log: {e}");
+                }
+            }
+            if should_log_trace {
+                let record = TraceRecord::new(
+                    model,
+                    state.config.upstream.clone(),
+                    false,
+                    gate.pivots_used,
+                    None,
+                    dynamic_budget,
+                    state.config.sim_threshold,
+                    state.config.streak_trigger,
+                    gate.similarities.clone(),
+                    messages,
+                    tools,
+                    gate.finalize_blocks_for_log(),
+                    gate.finalize_block_details_for_log(),
+                    interventions,
+                    gate.accumulated_reasoning,
+                    None,
+                    String::new(),
+                    Vec::new(),
+                );
+                if let Err(e) = append_trace(&state.config.log_path, &record).await {
+                    warn!("failed to append trace log: {e}");
+                }
+            }
+        }
+        return;
+    }
+
+    // Cache rendered template across Soft Pivot and Hard Escape
+    let rendered_prompt = match call_apply_template(&state, &fwd_headers, &request_body).await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("apply-template failed: {e}");
+            let err_chunk = make_chunk_json(
+                &chunk_id,
+                created,
+                &model,
+                json!({ "content": format!("\n[sophia-gate error: {e}]") }),
+                json!("stop"),
+            );
+            let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
+            let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+            return;
+        }
+    };
+
+    let comp_url = format!(
+        "{}/v1/completions",
+        state.config.upstream.trim_end_matches('/')
+    );
+    let mut escaped_content = String::new();
+    let mut escaped_tool_calls: Vec<LoggedToolCall> = Vec::new();
+    let mut tool_index: usize = 0;
+    let mut hard_escape_reason: Option<String> = None;
+
+    // Loop handles 0..=max_pivots Soft Pivots and at most 1 Hard Escape
+    while let Some(decision) = pending_decision.take() {
+        match decision {
+            GateDecision::Continue => break,
+            GateDecision::SoftPivot {
+                reason,
+                pivot_index,
+                trigger_char_offset,
+            } => {
+                let brief = format_reason_brief(&reason);
+                info!(
+                    model = %model,
+                    pivot = pivot_index,
+                    reason = %reason.kind_str(),
+                    detail = %brief,
+                    "loop detected; injecting soft pivot"
+                );
+                interventions.push(reason_to_event(
+                    "soft_pivot",
+                    &reason,
+                    trigger_char_offset,
+                    state.config.pivot_text.clone(),
+                ));
+
+                let notice = format!(
+                    "\n[sophia-gate: soft pivot #{pivot_index} ({brief}), redirecting]\n"
+                );
+                live_emit(&state.live_tx, &notice);
+                let notice_chunk = make_chunk_json(
+                    &chunk_id,
+                    created,
+                    &model,
+                    json!({ "reasoning_content": notice }),
+                    Value::Null,
+                );
+                if tx.send(Ok(sse_data_bytes(&notice_chunk))).await.is_err() {
+                    return;
+                }
+
+                // Build continuation prompt with pivot text and elevated presence_penalty (Item 5)
+                let continuation_prompt = build_continuation_prompt(
+                    &rendered_prompt,
+                    &gate.accumulated_reasoning,
+                    &state.config.pivot_text,
+                );
+                gate.record_pivot_text(&state.config.pivot_text);
+                let pivot_tok = estimate_delta_tokens(&state.config.pivot_text);
+                reasoning_tokens += pivot_tok;
+                generated_tokens += pivot_tok;
+
+                let comp_body = build_completion_body(
+                    &model,
+                    &continuation_prompt,
+                    &request_body,
+                    state.config.escape_max_tokens,
+                    Some(state.config.pivot_presence_penalty),
+                    generated_tokens,
+                );
+                let comp_resp = match state
+                    .client
+                    .post(&comp_url)
+                    .headers(fwd_headers.clone())
+                    .json(&comp_body)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        let status = r.status();
+                        let err_text = r.text().await.unwrap_or_default();
+                        warn!("soft pivot /v1/completions returned {status}: {err_text}");
+                        let err_chunk = make_chunk_json(
+                            &chunk_id,
+                            created,
+                            &model,
+                            json!({ "content": format!("\n[sophia-gate pivot HTTP {status}]") }),
+                            json!("stop"),
+                        );
+                        let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
+                        let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("soft pivot /v1/completions failed: {e}");
+                        let err_chunk = make_chunk_json(
+                            &chunk_id,
+                            created,
+                            &model,
+                            json!({ "content": format!("\n[sophia-gate pivot error: {e}]") }),
+                            json!("stop"),
+                        );
+                        let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
+                        let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                        return;
+                    }
+                };
+
+                let mut splitter = ThinkEndSplitter::new();
+                let mut parser = ToolCallStreamParser::new();
+                let mut comp_sse_buf = String::new();
+                let mut comp_stream = comp_resp.bytes_stream();
+                let mut escalated = false;
+
+                'pivot_loop: while let Some(item) = comp_stream.next().await {
+                    let bytes = match item {
+                        Ok(b) => b,
+                        Err(e) => {
+                            warn!("soft pivot SSE read error: {e}");
+                            break;
+                        }
+                    };
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.contains('\r') {
+                        comp_sse_buf.push_str(&text.replace("\r\n", "\n"));
+                    } else {
+                        comp_sse_buf.push_str(&text);
+                    }
+
+                    for data in drain_sse_events(&mut comp_sse_buf) {
+                        if data.trim() == "[DONE]" {
+                            break 'pivot_loop;
+                        }
+                        let Ok(v) = serde_json::from_str::<Value>(&data) else {
+                            continue;
+                        };
+                        let piece = v
+                            .pointer("/choices/0/text")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        let (r_part, c_part) = splitter.push(piece);
+                        if !r_part.is_empty() {
+                            let dt = estimate_delta_tokens(&r_part);
+                            reasoning_tokens += dt;
+                            generated_tokens += dt;
+                            live_emit(&state.live_tx, &r_part);
+                            let rc = make_chunk_json(
+                                &chunk_id,
+                                created,
+                                &model,
+                                json!({ "reasoning_content": r_part }),
+                                Value::Null,
+                            );
+                            if tx.send(Ok(sse_data_bytes(&rc))).await.is_err() {
+                                return;
+                            }
+                            let next_d = gate.push_reasoning_with_verifier(
+                                &r_part,
+                                state.embedder.as_ref(),
+                                state.verifier.as_deref(),
+                            );
+                            if !matches!(next_d, GateDecision::Continue) {
+                                pending_decision = Some(next_d);
+                                escalated = true;
+                                break 'pivot_loop;
+                            }
+                            if let Some(budget) = thinking_budget {
+                                if reasoning_tokens >= budget {
+                                    gate.triggered = true;
+                                    pending_decision = Some(GateDecision::HardEscape {
+                                        reason: TriggerReason::ThinkingBudgetExhausted {
+                                            tokens_used: reasoning_tokens,
+                                            budget,
+                                        },
+                                        trigger_char_offset: gate
+                                            .accumulated_reasoning
+                                            .chars()
+                                            .count(),
+                                    });
+                                    escalated = true;
+                                    break 'pivot_loop;
+                                }
+                            }
+                        }
+                        if !c_part.is_empty() {
+                            generated_tokens += estimate_delta_tokens(&c_part);
+                            let events = parser.push(&c_part);
+                            if !emit_parsed_events(
+                                events,
+                                &tx,
+                                &chunk_id,
+                                created,
+                                &model,
+                                &mut escaped_content,
+                                &mut escaped_tool_calls,
+                                &mut tool_index,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                drop(comp_stream);
+                if escalated {
+                    continue;
+                }
+
+                let (tail_r, _) = splitter.flush();
+                if !tail_r.is_empty() {
+                    let rc = make_chunk_json(
+                        &chunk_id,
+                        created,
+                        &model,
+                        json!({ "reasoning_content": tail_r }),
+                        Value::Null,
+                    );
+                    let _ = tx.send(Ok(sse_data_bytes(&rc))).await;
+                }
+                let remaining = parser.flush();
+                if !emit_parsed_events(
+                    remaining,
+                    &tx,
+                    &chunk_id,
+                    created,
+                    &model,
+                    &mut escaped_content,
+                    &mut escaped_tool_calls,
+                    &mut tool_index,
+                )
+                .await
+                {
+                    return;
+                }
+
+                let finish_reason = if escaped_tool_calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                };
+                let final_chunk = make_chunk_json(&chunk_id, created, &model, json!({}), json!(finish_reason));
+                let _ = tx.send(Ok(sse_data_bytes(&final_chunk))).await;
+                let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                break;
+            }
+            GateDecision::HardEscape {
+                reason,
+                trigger_char_offset,
+            } => {
+                let brief = format_reason_brief(&reason);
+                hard_escape_reason = Some(reason.kind_str().to_string());
+                info!(
+                    model = %model,
+                    reason = %reason.kind_str(),
+                    detail = %brief,
+                    blocks = gate.blocks.len(),
+                    "hard escape triggered; closing </think> and finalizing"
+                );
+                interventions.push(reason_to_event(
+                    "hard_escape",
+                    &reason,
+                    trigger_char_offset,
+                    state.config.escape_text.clone(),
+                ));
+
+                let notice = format!(
+                    "\n[sophia-gate: hard escape ({brief}), finalizing]\n"
+                );
+                live_emit(&state.live_tx, &notice);
+                let notice_chunk = make_chunk_json(
+                    &chunk_id,
+                    created,
+                    &model,
+                    json!({ "reasoning_content": notice }),
+                    Value::Null,
+                );
+                if tx.send(Ok(sse_data_bytes(&notice_chunk))).await.is_err() {
+                    return;
+                }
+
+                let continuation_prompt = build_continuation_prompt(
+                    &rendered_prompt,
+                    &gate.accumulated_reasoning,
+                    &state.config.escape_text,
+                );
+
+                // Keep original presence_penalty for final answer generation
+                let comp_body = build_completion_body(
+                    &model,
+                    &continuation_prompt,
+                    &request_body,
+                    state.config.escape_max_tokens,
+                    None,
+                    generated_tokens,
+                );
+                let comp_resp = match state
+                    .client
+                    .post(&comp_url)
+                    .headers(fwd_headers.clone())
+                    .json(&comp_body)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        let status = r.status();
+                        let err_text = r.text().await.unwrap_or_default();
+                        warn!("continuation /v1/completions returned {status}: {err_text}");
+                        let err_chunk = make_chunk_json(
+                            &chunk_id,
+                            created,
+                            &model,
+                            json!({ "content": format!("\n[sophia-gate continuation HTTP {status}]") }),
+                            json!("stop"),
+                        );
+                        let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
+                        let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("continuation /v1/completions failed: {e}");
+                        let err_chunk = make_chunk_json(
+                            &chunk_id,
+                            created,
+                            &model,
+                            json!({ "content": format!("\n[sophia-gate continuation error: {e}]") }),
+                            json!("stop"),
+                        );
+                        let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
+                        let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                        return;
+                    }
+                };
+
+                let mut parser = ToolCallStreamParser::new();
+                let mut comp_sse_buf = String::new();
+                let mut comp_stream = comp_resp.bytes_stream();
+
+                while let Some(item) = comp_stream.next().await {
+                    let bytes = match item {
+                        Ok(b) => b,
+                        Err(e) => {
+                            warn!("continuation SSE read error: {e}");
+                            break;
+                        }
+                    };
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.contains('\r') {
+                        comp_sse_buf.push_str(&text.replace("\r\n", "\n"));
+                    } else {
+                        comp_sse_buf.push_str(&text);
+                    }
+
+                    for data in drain_sse_events(&mut comp_sse_buf) {
+                        if data.trim() == "[DONE]" {
+                            break;
+                        }
+                        let Ok(v) = serde_json::from_str::<Value>(&data) else {
+                            continue;
+                        };
+                        let piece = v
+                            .pointer("/choices/0/text")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        let events = parser.push(piece);
+                        if !emit_parsed_events(
+                            events,
+                            &tx,
+                            &chunk_id,
+                            created,
+                            &model,
+                            &mut escaped_content,
+                            &mut escaped_tool_calls,
+                            &mut tool_index,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                }
+
+                let remaining = parser.flush();
+                if !emit_parsed_events(
+                    remaining,
+                    &tx,
+                    &chunk_id,
+                    created,
+                    &model,
+                    &mut escaped_content,
+                    &mut escaped_tool_calls,
+                    &mut tool_index,
+                )
+                .await
+                {
+                    return;
+                }
+
+                let finish_reason = if escaped_tool_calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                };
+                let final_chunk = make_chunk_json(&chunk_id, created, &model, json!({}), json!(finish_reason));
+                let _ = tx.send(Ok(sse_data_bytes(&final_chunk))).await;
+                let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                break;
+            }
+        }
+    }
+
+    // Log whenever triggered, pivoted, or log_all is enabled
+    let should_log_hard = state.config.log_uncertain;
+    let should_log_trace = gate.triggered || gate.pivots_used > 0 || state.config.log_all;
+    if should_log_hard || should_log_trace {
+        let prompt_hash = hash_last_user_prompt(&messages);
+        let had_intervention = gate.triggered || gate.pivots_used > 0;
+        let feedback = compute_implicit_feedback(
+            &state.last_req,
+            prompt_hash,
+            tx.is_closed(),
+            had_intervention,
+        );
+        if should_log_hard {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let pairs = gate.take_hard_pairs_for_log(&sid, &model, Some(feedback));
+            if let Err(e) = append_hard_pairs(&state.config.hard_pairs_path, &pairs).await {
+                warn!("failed to write hard pairs log to {}: {e}", state.config.hard_pairs_path.display());
+            }
+        }
+    }
+    if should_log_trace {
+        let record = TraceRecord::new(
+            model,
+            state.config.upstream.clone(),
+            gate.triggered,
+            gate.pivots_used,
+            hard_escape_reason,
+            dynamic_budget,
+            state.config.sim_threshold,
+            state.config.streak_trigger,
+            gate.similarities.clone(),
+            messages,
+            tools,
+            gate.finalize_blocks_for_log(),
+            gate.finalize_block_details_for_log(),
+            interventions,
+            gate.accumulated_reasoning,
+            if gate.triggered {
+                Some(state.config.escape_text.clone())
+            } else {
+                None
+            },
+            escaped_content,
+            escaped_tool_calls,
+        );
+        if let Err(e) = append_trace(&state.config.log_path, &record).await {
+            warn!("failed to write trace record to {}: {e}", state.config.log_path.display());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_parsed_events(
+    events: Vec<ParsedEvent>,
+    tx: &mpsc::Sender<Result<Bytes, Infallible>>,
+    chunk_id: &str,
+    created: u64,
+    model: &str,
+    escaped_content: &mut String,
+    escaped_tool_calls: &mut Vec<LoggedToolCall>,
+    tool_index: &mut usize,
+) -> bool {
+    for ev in events {
+        match ev {
+            ParsedEvent::Content(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                escaped_content.push_str(&text);
+                let chunk = make_chunk_json(
+                    chunk_id,
+                    created,
+                    model,
+                    json!({ "content": text }),
+                    Value::Null,
+                );
+                if tx.send(Ok(sse_data_bytes(&chunk))).await.is_err() {
+                    return false;
+                }
+            }
+            ParsedEvent::ToolCall {
+                id,
+                name,
+                arguments_json,
+            } => {
+                let idx = *tool_index;
+                *tool_index += 1;
+                escaped_tool_calls.push(LoggedToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: arguments_json.clone(),
+                });
+                let chunk = make_chunk_json(
+                    chunk_id,
+                    created,
+                    model,
+                    json!({
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments_json
+                            }
+                        }]
+                    }),
+                    Value::Null,
+                );
+                if tx.send(Ok(sse_data_bytes(&chunk))).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn call_apply_template(
+    state: &AppState,
+    fwd_headers: &reqwest::header::HeaderMap,
+    request_body: &Value,
+) -> anyhow::Result<String> {
+    let mut payload = Map::new();
+    for key in ["model", "messages", "reasoning_effort", "cache_salt"] {
+        if let Some(v) = request_body.get(key) {
+            if !v.is_null() {
+                payload.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    if let Some(tools) = request_body.get("tools") {
+        if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            payload.insert("tools".to_string(), tools.clone());
+        }
+    }
+    payload.insert("add_generation_prompt".to_string(), json!(true));
+
+    let url = format!(
+        "{}/apply-template",
+        state.config.upstream.trim_end_matches('/')
+    );
+    let resp = state
+        .client
+        .post(&url)
+        .headers(fwd_headers.clone())
+        .json(&Value::Object(payload))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: Value = resp.json().await?;
+    if !status.is_success() {
+        anyhow::bail!("apply-template HTTP {status}: {body}");
+    }
+    body.get("prompt")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("apply-template response missing 'prompt' field"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embedder::HeuristicEmbedder;
+    use tokio::net::TcpListener;
+
+    fn test_config(upstream: String, log_path: std::path::PathBuf, max_pivots: usize) -> Config {
+        Config {
+            listen: "127.0.0.1:0".to_string(),
+            upstream,
+            embedder: crate::config::EmbedderKind::Heuristic,
+            sim_threshold: 0.80,
+            streak_trigger: 2,
+            min_block_chars: 30,
+            history_window: 10,
+            verifier: false,
+            no_verifier: true,
+            verifier_model_dir: std::env::temp_dir(),
+            verifier_threads: 1,
+            stage1_sim_threshold: 0.82,
+            stage1_revisit_min: 2,
+            verifier_soft_threshold: 0.59,
+            verifier_hit_threshold: 0.25,
+            verifier_soft_hits: 2,
+            verifier_hard_hits: 3,
+            safetynet_revisit: 10,
+            safetynet_min_prob: 0.15,
+            safetynet_streak: 4,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots,
+            pivot_text: "\n[PIVOT_NOW]\n".to_string(),
+            pivot_presence_penalty: 0.25,
+            dynamic_budget: true,
+            no_dynamic_budget: false,
+            escape_text: "I have already verified this step. Now I will finalize.\n</think>\n"
+                .to_string(),
+            escape_max_tokens: 1024,
+            log_path,
+            log_all: false,
+            log_uncertain: false,
+            hard_pairs_path: std::env::temp_dir().join("sophia_hard_pairs_test.jsonl"),
+            cache_dir: std::env::temp_dir(),
+            live_log: std::env::temp_dir().join("sophia_live_test.log"),
+            metrics_path: std::env::temp_dir().join("sophia_metrics_test.jsonl"),
+        }
+    }
+
+    async fn mock_chat(axum::Json(body): axum::Json<Value>) -> Response {
+        assert!(body.get("thinking_token_budget").is_some());
+        let chunks = vec![
+            json!({
+                "id": "chatcmpl-test",
+                "created": 1234,
+                "model": "local/test",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+            }),
+            json!({
+                "id": "chatcmpl-test",
+                "created": 1234,
+                "model": "local/test",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Checking the schema fields and required JSON keys carefully.\n"}, "finish_reason": null}]
+            }),
+            json!({
+                "id": "chatcmpl-test",
+                "created": 1234,
+                "model": "local/test",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Wait, checking the schema fields and required JSON keys carefully.\n"}, "finish_reason": null}]
+            }),
+            json!({
+                "id": "chatcmpl-test",
+                "created": 1234,
+                "model": "local/test",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Wait, checking the schema fields and required JSON keys carefully.\n"}, "finish_reason": null}]
+            }),
+            json!({
+                "id": "chatcmpl-test",
+                "created": 1234,
+                "model": "local/test",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Wait, still looping forever here."}, "finish_reason": null}]
+            }),
+        ];
+        let mut body = String::new();
+        for c in chunks {
+            body.push_str(&format!("data: {c}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+
+        Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn mock_apply_template(axum::Json(body): axum::Json<Value>) -> axum::Json<Value> {
+        assert!(body.get("messages").is_some());
+        assert_eq!(body.get("add_generation_prompt"), Some(&json!(true)));
+        axum::Json(json!({
+            "prompt": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        }))
+    }
+
+    async fn mock_completions_escape(axum::Json(body): axum::Json<Value>) -> Response {
+        assert!(body.get("logit_bias").is_none());
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap();
+        assert!(prompt.contains("</think>\n"));
+        assert!(body.get("presence_penalty").is_none());
+        let chunks = [
+            json!({"choices": [{"text": "Running tool. <tool_call>\n<function=list_dir>\n"}]}),
+            json!({"choices": [{"text": "<parameter=path>\n/tmp/example\n</parameter>\n</function>\n</tool_call>"}]}),
+        ];
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str(&format!("data: {c}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(out))
+            .unwrap()
+    }
+
+    async fn mock_completions_pivot_then_close(axum::Json(body): axum::Json<Value>) -> Response {
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap();
+        assert!(prompt.contains("[PIVOT_NOW]"));
+        assert_eq!(body.get("presence_penalty"), Some(&json!(0.25)));
+        let chunks = [
+            json!({"choices": [{"text": "Moving forward with a concrete plan now.\n</th"}]}),
+            json!({"choices": [{"text": "ink>\nFinal clean answer!"}]}),
+        ];
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str(&format!("data: {c}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(out))
+            .unwrap()
+    }
+
+    async fn mock_completions_pivot_then_escape(axum::Json(body): axum::Json<Value>) -> Response {
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap();
+        if prompt.contains("</think>\n") {
+            assert!(body.get("presence_penalty").is_none());
+            let out = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"text": "Escaped after pivot."}]})
+            );
+            return Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(out))
+                .unwrap();
+        }
+        assert!(prompt.contains("[PIVOT_NOW]"));
+        assert_eq!(body.get("presence_penalty"), Some(&json!(0.25)));
+        let chunks = [
+            json!({"choices": [{"text": "Checking the schema fields and required JSON keys carefully.\n"}]}),
+            json!({"choices": [{"text": "Wait, checking the schema fields and required JSON keys carefully.\n"}]}),
+            json!({"choices": [{"text": "Wait, checking the schema fields and required JSON keys carefully.\n"}]}),
+            json!({"choices": [{"text": "Wait, still looping after pivot."}]}),
+        ];
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str(&format!("data: {c}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(out))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn end_to_end_escape_and_tool_call_and_logging() {
+        let mock_app = Router::new()
+            .route("/v1/chat/completions", post(mock_chat))
+            .route("/apply-template", post(mock_apply_template))
+            .route("/v1/completions", post(mock_completions_escape));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_gate_test_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let state = AppState {
+            config: Arc::new(test_config(format!("http://{mock_addr}"), log_path.clone(), 0)),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let proxy_app = build_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "local/test",
+                "stream": true,
+                "messages": [{"role": "user", "content": "list home dir"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_sse = resp.text().await.unwrap();
+
+        assert!(raw_sse.contains("sophia-gate: hard escape"));
+        assert!(raw_sse.contains("Running tool."));
+        assert!(raw_sse.contains("\"name\":\"list_dir\""));
+        assert!(raw_sse.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(raw_sse.contains("data: [DONE]"));
+
+        let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
+        let rec: Value = serde_json::from_str(log_content.trim()).unwrap();
+        assert_eq!(rec["triggered"], true);
+        assert_eq!(rec["pivots_used"], 0);
+        assert_eq!(rec["trigger_reason"], "semantic_loop");
+        assert_eq!(rec["dynamic_thinking_budget"], 4096);
+        assert_eq!(rec["interventions"][0]["kind"], "hard_escape");
+        assert!(!rec["block_details"].as_array().unwrap().is_empty());
+        assert_eq!(rec["escaped_tool_calls"][0]["name"], "list_dir");
+        let _ = tokio::fs::remove_file(&log_path).await;
+    }
+
+    #[tokio::test]
+    async fn end_to_end_soft_pivot_natural_finish() {
+        let mock_app = Router::new()
+            .route("/v1/chat/completions", post(mock_chat))
+            .route("/apply-template", post(mock_apply_template))
+            .route("/v1/completions", post(mock_completions_pivot_then_close));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_gate_pivot_ok_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let state = AppState {
+            config: Arc::new(test_config(format!("http://{mock_addr}"), log_path.clone(), 1)),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let proxy_app = build_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "local/test",
+                "stream": true,
+                "messages": [{"role": "user", "content": "list home dir"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_sse = resp.text().await.unwrap();
+
+        assert!(raw_sse.contains("sophia-gate: soft pivot #1"));
+        assert!(raw_sse.contains("Moving forward with a concrete plan now."));
+        assert!(raw_sse.contains("Final clean answer!"));
+        assert!(raw_sse.contains("\"finish_reason\":\"stop\""));
+
+        let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
+        let rec: Value = serde_json::from_str(log_content.trim()).unwrap();
+        assert_eq!(rec["triggered"], false);
+        assert_eq!(rec["pivots_used"], 1);
+        assert_eq!(rec["interventions"][0]["kind"], "soft_pivot");
+        assert_eq!(rec["escaped_content"], "\nFinal clean answer!");
+        let _ = tokio::fs::remove_file(&log_path).await;
+    }
+
+    #[tokio::test]
+    async fn end_to_end_soft_pivot_escalates_to_hard_escape() {
+        let mock_app = Router::new()
+            .route("/v1/chat/completions", post(mock_chat))
+            .route("/apply-template", post(mock_apply_template))
+            .route("/v1/completions", post(mock_completions_pivot_then_escape));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_gate_pivot_esc_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let state = AppState {
+            config: Arc::new(test_config(format!("http://{mock_addr}"), log_path.clone(), 1)),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let proxy_app = build_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "local/test",
+                "stream": true,
+                "messages": [{"role": "user", "content": "list home dir"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_sse = resp.text().await.unwrap();
+
+        assert!(raw_sse.contains("sophia-gate: soft pivot #1"));
+        assert!(raw_sse.contains("sophia-gate: hard escape"));
+        assert!(raw_sse.contains("Escaped after pivot."));
+
+        let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
+        let rec: Value = serde_json::from_str(log_content.trim()).unwrap();
+        assert_eq!(rec["triggered"], true);
+        assert_eq!(rec["pivots_used"], 1);
+        assert_eq!(rec["interventions"].as_array().unwrap().len(), 2);
+        assert_eq!(rec["interventions"][0]["kind"], "soft_pivot");
+        assert_eq!(rec["interventions"][1]["kind"], "hard_escape");
+        let _ = tokio::fs::remove_file(&log_path).await;
+    }
+
+    #[test]
+    fn estimate_budget_tiers() {
+        assert_eq!(
+            estimate_thinking_budget(&json!({"messages": [{"role": "user", "content": "hi"}]})),
+            4096
+        );
+        assert_eq!(
+            estimate_thinking_budget(&json!({
+                "messages": [{"role": "user", "content": "check status"}],
+                "tools": [{"type": "function"}]
+            })),
+            12288
+        );
+        assert_eq!(
+            estimate_thinking_budget(&json!({
+                "messages": [{"role": "user", "content": "```python\ndef f(): pass\n``` debug this"}]
+            })),
+            24576
+        );
+    }
+
+    #[test]
+    fn think_end_splitter_handles_split_tag() {
+        let mut sp = ThinkEndSplitter::new();
+        assert_eq!(sp.push("hello </th"), ("hello ".to_string(), String::new()));
+        assert_eq!(sp.push("ink>\nworld"), (String::new(), "\nworld".to_string()));
+        assert_eq!(sp.push("!"), (String::new(), "!".to_string()));
+    }
+
+    #[test]
+    fn build_completion_body_respects_remaining_max_tokens() {
+        let req = json!({
+            "max_tokens": 1000,
+            "temperature": 0.6,
+        });
+        let b1 = build_completion_body("m", "p", &req, 4096, Some(0.25), 350);
+        assert_eq!(b1["max_tokens"], 650);
+        // Floor at 64 when almost exhausted so final answer can still close cleanly
+        let b2 = build_completion_body("m", "p", &req, 4096, None, 990);
+        assert_eq!(b2["max_tokens"], 64);
+        // Never exceeds orig_max even if orig_max < 64
+        let tiny = json!({ "max_completion_tokens": 40 });
+        let b3 = build_completion_body("m", "p", &tiny, 4096, None, 35);
+        assert_eq!(b3["max_tokens"], 40);
+        assert_eq!(estimate_delta_tokens(""), 0);
+        assert_eq!(estimate_delta_tokens("a"), 1);
+        assert_eq!(estimate_delta_tokens("abcdefgh"), 2);
+    }
+
+    #[tokio::test]
+    async fn soft_pivot_respects_thinking_token_budget_and_escalates() {
+        let max_seen = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let max_seen_comp = max_seen.clone();
+
+        async fn mock_chat_budget() -> Response {
+            let b0 = "Wait, checking step alpha with unique context one and values 11.\n";
+            let b1 = "Wait, checking step alpha with unique context one and values 11.\n";
+            let b2 = "Wait, checking step alpha with unique context one and values 11.\n";
+            let chunks = vec![
+                json!({"id":"c1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":b0},"finish_reason":null}]}),
+                json!({"id":"c1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":b1},"finish_reason":null}]}),
+                json!({"id":"c1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":b2},"finish_reason":null}]}),
+                json!({"id":"c1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":"Actually, done?"},"finish_reason":null}]}),
+            ];
+            let body = chunks.into_iter().map(|c| format!("data: {c}\n\n")).collect::<String>();
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }
+
+        let mock_app = Router::new()
+            .route("/v1/chat/completions", post(mock_chat_budget))
+            .route("/apply-template", post(|| async { axum::Json(json!({"prompt": "<|im_start|>assistant\n"})) }))
+            .route(
+                "/v1/completions",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let max_seen_comp = max_seen_comp.clone();
+                    async move {
+                        let mt = body["max_tokens"].as_u64().unwrap();
+                        max_seen_comp.lock().unwrap().push(mt);
+                        let p = body["prompt"].as_str().unwrap_or("");
+                        let chunk = if p.contains("</think>") {
+                            json!({"choices":[{"text":"Final answer after budget cap."}]})
+                        } else {
+                            // Distinct non-looping text that exceeds the tiny remaining thinking_token_budget
+                            json!({"choices":[{"text":"Exploring completely different approach involving prime factorization and modular arithmetic over distinct residue classes."}]})
+                        };
+                        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_gate_budget_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState {
+            config: Arc::new(test_config(format!("http://{mock_addr}"), log_path.clone(), 1)),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let proxy_app = build_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await.unwrap() });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "local/t",
+                "stream": true,
+                "max_tokens": 500,
+                "thinking_token_budget": 50,
+                "messages": [{"role": "user", "content": "test budget"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_sse = resp.text().await.unwrap();
+
+        assert!(raw_sse.contains("sophia-gate: soft pivot #1"));
+        assert!(raw_sse.contains("thinking_budget="));
+        assert!(raw_sse.contains("Final answer after budget cap."));
+
+        let seen = max_seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "expected Soft Pivot then Hard Escape completions");
+        assert!(seen[0] < 500, "soft pivot max_tokens should subtract generated tokens: {seen:?}");
+        assert!(seen[1] < seen[0], "hard escape max_tokens should keep decreasing: {seen:?}");
+
+        let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
+        let rec: Value = serde_json::from_str(log_content.trim()).unwrap();
+        assert_eq!(rec["trigger_reason"], "thinking_budget_exhausted");
+        let _ = tokio::fs::remove_file(&log_path).await;
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "updated_at": "2026-12-26T14:46:35.032289+00:00",
+  "pt_test_auc": 0.851,
+  "onnx_test_auc": 0.8354,
+  "cpu4t_med_ms": 42.8,
+  "live_labeled_total": 383
+}

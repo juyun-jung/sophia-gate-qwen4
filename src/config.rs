@@ -1,0 +1,243 @@
+use std::path::PathBuf;
+
+use clap::{ArgAction, Parser, ValueEnum};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EmbedderKind {
+    /// CPU-only INT8 ONNX all-MiniLM-L6-v2 via fastembed (~23MB model)
+    Onnx,
+    /// Zero-dependency hashed word/bigram/char-ngram cosine embedder
+    Heuristic,
+}
+
+fn default_cache_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".cache")
+        .join("sophia-gate")
+}
+
+fn default_verifier_model_dir() -> PathBuf {
+    default_cache_dir().join("models").join("deberta-v3-loop-v25")
+}
+
+fn default_log_path() -> PathBuf {
+    default_cache_dir().join("sophia_traces.jsonl")
+}
+
+fn default_hard_pairs_path() -> PathBuf {
+    default_cache_dir().join("sophia_hard_pairs.jsonl")
+}
+
+fn default_metrics_path() -> PathBuf {
+    default_cache_dir().join("dflash_metrics.jsonl")
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(name = "sophia-gate", about = "Path-C 2-stage semantic loop gate proxy for Splash + Claude Code / OpenAI clients")]
+pub struct Config {
+    /// Local address to listen on (Claude Code / OpenAI clients connect here)
+    #[arg(long, env = "SOPHIA_LISTEN", default_value = "127.0.0.1:8000")]
+    pub listen: String,
+
+    /// Upstream Splash server base URL
+    #[arg(long, env = "SOPHIA_UPSTREAM", default_value = "http://127.0.0.1:8001")]
+    pub upstream: String,
+
+    /// Embedding backend used for semantic similarity between thought blocks
+    #[arg(long, env = "SOPHIA_EMBEDDER", value_enum, default_value_t = EmbedderKind::Onnx)]
+    pub embedder: EmbedderKind,
+
+    /// Cosine similarity threshold to consider two thought blocks the same state
+    #[arg(long, env = "SOPHIA_SIM_THRESHOLD", default_value_t = 0.85)]
+    pub sim_threshold: f32,
+
+    /// Same-state transitions required to trigger intervention (3 = allow 1st & 2nd check, act on 3rd)
+    #[arg(long, env = "SOPHIA_STREAK_TRIGGER", default_value_t = 3)]
+    pub streak_trigger: usize,
+
+    /// Minimum characters in a thought block before scoring it
+    #[arg(long, env = "SOPHIA_MIN_BLOCK_CHARS", default_value_t = 60)]
+    pub min_block_chars: usize,
+
+    /// Sliding window of recent thought blocks for non-adjacent cycle detection (A->B->A->B)
+    #[arg(long, env = "SOPHIA_HISTORY_WINDOW", default_value_t = 25)]
+    pub history_window: usize,
+
+    /// Enable Stage-2 ONNX DeBERTa-v3-xsmall loop verifier (OptB-3Hit + SafetyNet)
+    #[arg(
+        long,
+        env = "SOPHIA_VERIFIER",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    pub verifier: bool,
+
+    /// Disable Stage-2 ONNX loop verifier (fall back to legacy cosine streak gate)
+    #[arg(long, conflicts_with = "verifier", default_value_t = false)]
+    pub no_verifier: bool,
+
+    /// Directory containing Stage-2 verifier model.onnx and tokenizer.json
+    #[arg(
+        long,
+        env = "SOPHIA_VERIFIER_MODEL_DIR",
+        default_value_os_t = default_verifier_model_dir()
+    )]
+    pub verifier_model_dir: PathBuf,
+
+    /// CPU intra-op threads for Stage-2 ONNX verifier
+    #[arg(long, env = "SOPHIA_VERIFIER_THREADS", default_value_t = 4)]
+    pub verifier_threads: usize,
+
+    /// Stage-1 cosine threshold over history_window (w=25) to invoke Stage-2 verifier
+    #[arg(long, env = "SOPHIA_STAGE1_SIM_THRESHOLD", default_value_t = 0.82)]
+    pub stage1_sim_threshold: f32,
+
+    /// Stage-1 minimum revisit count (including current block) within history_window
+    #[arg(long, env = "SOPHIA_STAGE1_REVISIT_MIN", default_value_t = 2)]
+    pub stage1_revisit_min: usize,
+
+    /// Verifier P(LOOP) threshold for immediate Soft Pivot
+    #[arg(long, env = "SOPHIA_VERIFIER_SOFT_THRESHOLD", default_value_t = 0.59)]
+    pub verifier_soft_threshold: f32,
+
+    /// Verifier P(LOOP) threshold counted as a cumulative hit
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_THRESHOLD", default_value_t = 0.25)]
+    pub verifier_hit_threshold: f32,
+
+    /// Cumulative verifier hits required for Soft Pivot (if not already triggered by soft threshold)
+    #[arg(long, env = "SOPHIA_VERIFIER_SOFT_HITS", default_value_t = 2)]
+    pub verifier_soft_hits: usize,
+
+    /// Cumulative verifier hits required for Hard Escape
+    #[arg(long, env = "SOPHIA_VERIFIER_HARD_HITS", default_value_t = 3)]
+    pub verifier_hard_hits: usize,
+
+    /// SafetyNet revisit count within history_window that forces Hard Escape (with min prob)
+    #[arg(long, env = "SOPHIA_SAFETYNET_REVISIT", default_value_t = 10)]
+    pub safetynet_revisit: usize,
+
+    /// SafetyNet minimum verifier P(LOOP) required alongside safetynet_revisit
+    #[arg(long, env = "SOPHIA_SAFETYNET_MIN_PROB", default_value_t = 0.15)]
+    pub safetynet_min_prob: f32,
+
+    /// SafetyNet w=10 consecutive sim_threshold streak that forces Hard Escape
+    #[arg(long, env = "SOPHIA_SAFETYNET_STREAK", default_value_t = 4)]
+    pub safetynet_streak: usize,
+
+    /// Fallback max characters per thought block when no discourse marker appears
+    #[arg(long, env = "SOPHIA_MAX_BLOCK_CHARS", default_value_t = 500)]
+    pub max_block_chars: usize,
+
+    /// Consecutive identical extracted candidate answers to trigger early Hard Escape (0 disables)
+    #[arg(long, env = "SOPHIA_ANSWER_CONVERGENCE_TRIGGER", default_value_t = 3)]
+    pub answer_convergence_trigger: usize,
+
+    /// Maximum Soft Pivot interventions before escalating to Hard Escape (0 disables Soft Pivot)
+    #[arg(long, env = "SOPHIA_MAX_PIVOTS", default_value_t = 1)]
+    pub max_pivots: usize,
+
+    /// Continuation text injected on Soft Pivot to redirect thinking without closing </think>
+    #[arg(
+        long,
+        env = "SOPHIA_PIVOT_TEXT",
+        default_value = "\n[Stop repeating the previous check. Commit to one assumption and move directly to the next step.]\n"
+    )]
+    pub pivot_text: String,
+
+    /// presence_penalty applied during Soft Pivot thinking continuation (0.0 leaves original)
+    #[arg(long, env = "SOPHIA_PIVOT_PRESENCE_PENALTY", default_value_t = 0.25)]
+    pub pivot_presence_penalty: f32,
+
+    /// Dynamically inject thinking_token_budget when client omits it
+    #[arg(
+        long,
+        env = "SOPHIA_DYNAMIC_BUDGET",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    pub dynamic_budget: bool,
+
+    /// Disable dynamic thinking_token_budget injection
+    #[arg(long, conflicts_with = "dynamic_budget", default_value_t = false)]
+    pub no_dynamic_budget: bool,
+
+    /// Continuation prefill injected when a Hard Escape is triggered
+    #[arg(
+        long,
+        env = "SOPHIA_ESCAPE_TEXT",
+        default_value = "I have already verified this step. Now I will finalize the response.\n</think>\n"
+    )]
+    pub escape_text: String,
+
+    /// Default max_tokens used for /v1/completions continuation when the client omits max_tokens
+    #[arg(long, env = "SOPHIA_ESCAPE_MAX_TOKENS", default_value_t = 4096)]
+    pub escape_max_tokens: u64,
+
+    /// JSONL trace log output path for Path-A LoRA training data collection
+    #[arg(
+        long,
+        env = "SOPHIA_LOG_PATH",
+        default_value_os_t = default_log_path()
+    )]
+    pub log_path: PathBuf,
+
+    /// Log all thinking requests (default logs triggered or pivoted requests)
+    #[arg(long, env = "SOPHIA_LOG_ALL", default_value_t = false)]
+    pub log_all: bool,
+
+    /// Enable lightweight selective sidecar logging (`sophia_hard_pairs.jsonl`)
+    /// for uncertain/intervention/high-revisit verifier pairs
+    #[arg(
+        long,
+        env = "SOPHIA_LOG_UNCERTAIN",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    pub log_uncertain: bool,
+
+    /// Output JSONL sidecar path for selected hard verifier pairs
+    #[arg(
+        long,
+        env = "SOPHIA_HARD_PAIRS_PATH",
+        default_value_os_t = default_hard_pairs_path()
+    )]
+    pub hard_pairs_path: PathBuf,
+
+    /// Cache directory for ONNX embedding model files
+    #[arg(
+        long,
+        env = "SOPHIA_CACHE_DIR",
+        default_value_os_t = default_cache_dir()
+    )]
+    pub cache_dir: PathBuf,
+
+    /// Optional live streaming log path for watching intercepted thinking in real time (e.g. via c.sh)
+    #[arg(
+        long,
+        env = "SOPHIA_LIVE_LOG",
+        default_value = "/tmp/sophia_live_thinking.log"
+    )]
+    pub live_log: PathBuf,
+
+    /// JSONL sidecar recording DFLASH speculative-decode counters (draft_n / draft_n_accepted)
+    /// per response — Claude Code's typed Usage struct drops these fields, so the
+    /// statusline reads them from this file instead of the transcript.
+    #[arg(
+        long,
+        env = "SOPHIA_METRICS_PATH",
+        default_value_os_t = default_metrics_path()
+    )]
+    pub metrics_path: PathBuf,
+}
+
+impl Config {
+    pub fn dynamic_budget_enabled(&self) -> bool {
+        self.dynamic_budget && !self.no_dynamic_budget
+    }
+
+    pub fn verifier_enabled(&self) -> bool {
+        self.verifier && !self.no_verifier
+    }
+}
