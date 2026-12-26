@@ -61,9 +61,9 @@ Evaluated on frozen hold-out splits and a 46-trace streaming simulation (thresho
   - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`2` hits for Soft Pivot, `3` hits for Hard Escape) mitigates this, but `Ord50 > 0.25` still flags `11 / 50` ordinary traces at the single-block level.
   - **INT8 quantization drift**: Dynamic INT8 quantization shifts borderline probabilities near `p ≈ 0.5` relative to PyTorch FP32 (and minor rounding differences can appear across ONNX Runtime versions), though extreme scores remain tightly aligned.
   - **Not tested outside reasoning-token streaming**: If an upstream model suppresses or omits raw thinking tokens, or does not support `/v1/completions` continuation, Stage 2 / Soft Pivot / Hard Escape cannot operate.
-  - **No training data included**: Only the compiled ONNX verifier weights and code are published.
+  - **No GPQA/HealthBench data included**: All GPQA-Diamond and HealthBench traces were strictly excluded to prevent benchmark contamination. The sanitized base training splits (`data/splits_v25_public.json`, ~4.2 MB) are included so external users can fine-tune stably with only 100–200 of their own pairs.
 
-> **Disclaimer (Coding & Agentic Tasks):** The bundled `v2.6` verifier was primarily trained and evaluated on math, science, and general reasoning traces — **not** specifically on coding or multi-turn agentic workflows. Performance on coding benchmarks (e.g., LiveCodeBench) and real-world coding agents (where legitimate iterative debugging can look like repetition, and where tool-call loops happen across turns rather than inside a single `<think>` block) is currently unvalidated and **may be disappointing**. Use it only as a lightweight helper to curb runaway single-turn thinking loops, not as a general-purpose agent loop guard.
+> **Disclaimer (Coding & Agentic Tasks):** The bundled `v2.6` verifier was primarily trained on math, science, and general reasoning traces, plus a smaller subset of single-turn algorithmic coding (`342` pairs from `Bespoke-Stratos`) and sanitized local Qwen4 dev/tool traces (`159` train pairs). Performance on general coding benchmarks (e.g., LiveCodeBench) and real-world multi-turn coding agents (where legitimate iterative debugging can look like repetition, and where tool-call loops happen across turns rather than inside a single `<think>` block) is currently unvalidated and **may be disappointing**. Use it only as a lightweight helper to curb runaway single-turn thinking loops, not as a general-purpose agent loop guard.
 
 ---
 
@@ -144,17 +144,23 @@ pip install -r scripts/requirements-retrain.txt
 ```
 
 ### 3. Train a Custom INT8 ONNX Verifier
-Because the private base dataset (`splits_v25_base.json`) and PyTorch FP32 checkpoint behind the bundled `v2.6` weights are not published, external users train from scratch in `--standalone` mode using the public Hugging Face base (`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`, with a cleanly re-initialized binary head).
+The repository includes a sanitized public base dataset at [`data/splits_v25_public.json`](data/splits_v25_public.json) (~4.2 MB):
+- **`train`: `2,063` pairs** (`1,319` `PROGRESS`, `744` `LOOP`) — composed of `overthinking` / QwQ traces (`568`), `DeepSeek-R1` math (`550`), `s1K` science (`396`), `Bespoke-Stratos` coding (`342`), sanitized local Qwen4 dev traces (`159`, paths masked to `~`), and isolated Qwen4 AIME 2025 math pairs (`48`).
+- **`val`: `174` / `test`: `168` / `ord50`: `50`** (frozen hold-out splits).
+- **GPQA-Diamond and HealthBench traces are strictly excluded** to respect benchmark anti-contamination guidelines.
 
-**Recommended data sizes:**
-- **First standalone fine-tune (from scratch)**: minimum **`300`** labeled pairs with at least **`60`** per class (`PROGRESS` / `LOOP`) enforced by the script; **`500–1,000` pairs recommended** for stable generalization *(for reference, our `v1` reached `Test AUC ~0.81` at `658` pairs and `v2.5` reached `~0.85` at `2,015` pairs)*.
-- **Subsequent incremental retrains**: every **`100–200`** new labeled pairs (default `--threshold 100`). After the first `--standalone` run passes (`ONNX Test AUC >= 0.70`, `CPU4T med <= 65 ms`), it freezes its `val`/`test` split at `~/.cache/sophia-gate/training/standalone_splits.json` and saves the PyTorch checkpoint — running the same `--standalone` command later automatically switches to leak-free incremental fine-tuning with a regression guard.
+Because `scripts/retrain_v25.py` automatically falls back to `data/splits_v25_public.json`, external users only need **100–200** of their own labeled pairs (no huge zero-base dataset required):
+- **Default mode (recommended, uses `data/splits_v25_public.json`)**: on the first run (no local PyTorch checkpoint yet), it trains `4` epochs from the public Hugging Face base (`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`, cleanly re-initialized binary head) on `2,063 + your_pairs × 2` (`ONNX Test AUC >= 0.78`, `CPU4T med <= 65 ms`), saves the PyTorch checkpoint, and deploys `model.onnx`. Subsequent runs automatically switch to fast `2`-epoch incremental updates with a regression guard.
+- **Optional `--standalone` mode** (no bundled base data): requires minimum **`300`** labeled pairs (`>= 60` per class, **`500–1,000` recommended** for stable generalization) and freezes its own `standalone_splits.json`.
 
 ```bash
 # Check how many new candidate pairs have been collected
 python3 scripts/retrain_v25.py --status
 
-# 1st run (requires >=300 labeled pairs, >=60 per class) & subsequent incremental runs (every 100-200 new pairs)
+# Recommended: fine-tune on bundled public base + your 100-200 new pairs
+python3 scripts/retrain_v25.py --deploy-dir ./models/deberta-v3-loop-v25
+
+# Optional: pure-scratch training using only your own pairs (>=300 pairs, >=60 per class)
 python3 scripts/retrain_v25.py --standalone --deploy-dir ./models/deberta-v3-loop-v25
 ```
 
@@ -179,11 +185,10 @@ and retrain sophia-gate-qwen4's loop verifier:
 3. Save the labeled records to ~/.cache/sophia-gate/sophia_hard_pairs_labeled.jsonl
    preserving all original fields plus "label".
 4. Check sample count before training:
-   - First standalone run (no ~/.cache/sophia-gate/training/standalone_splits.json yet):
-     require >= 300 labeled pairs and >= 60 per class (500-1,000 recommended).
-   - Subsequent incremental runs: run every 100-200 new labeled pairs.
+   - Default (uses bundled data/splits_v25_public.json): run once 100-200 new pairs are collected.
+   - Only if using --standalone without bundled data: require >= 300 pairs (>= 60 per class; 500-1,000 recommended).
 5. Install scripts/requirements-retrain.txt if missing, then run:
-   python3 scripts/retrain_v25.py --standalone --label-mode import --deploy-dir ./models/deberta-v3-loop-v25
+   python3 scripts/retrain_v25.py --label-mode import --deploy-dir ./models/deberta-v3-loop-v25
 6. Report label distribution, validation/test AUC, CPU latency, and whether the
    new model passed the deployment check.
 ```

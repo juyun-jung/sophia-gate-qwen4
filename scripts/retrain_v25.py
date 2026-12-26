@@ -21,6 +21,11 @@ import urllib.request
 from datetime import datetime, timezone
 
 BASE_DIR = os.environ.get("SOPHIA_CACHE_DIR", os.path.expanduser("~/.cache/sophia-gate"))
+REPO_PUBLIC_SPLITS = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data",
+    "splits_v25_public.json",
+)
 DEFAULT_HARD_PAIRS = os.path.join(BASE_DIR, "sophia_hard_pairs.jsonl")
 DEFAULT_STATE_FILE = os.path.join(BASE_DIR, "retrain_state.json")
 DEFAULT_BASE_SPLITS = os.path.join(BASE_DIR, "training", "splits_v25_base.json")
@@ -406,22 +411,39 @@ def run_incremental_train(
                 f"(PROGRESS={n_neg}, LOOP={n_pos}, base={base_model})"
             )
     else:
-        if not os.path.exists(base_splits_path) or not os.path.exists(init_pt_dir):
-            print("[retrain] 기본 증분 학습에 필요한 base split 또는 PyTorch 체크포인트를 찾지 못했습니다.")
+        if os.path.exists(base_splits_path):
+            resolved_splits = base_splits_path
+        elif os.path.exists(REPO_PUBLIC_SPLITS):
+            resolved_splits = REPO_PUBLIC_SPLITS
+            print(f"[retrain] 공개 베이스 데이터셋 사용: {resolved_splits}")
+        else:
+            print("[retrain] 기본 증분 학습에 필요한 base split을 찾지 못했습니다.")
             print(f"          base_splits={base_splits_path}")
-            print(f"          init_pt={init_pt_dir}")
+            print(f"          public_splits={REPO_PUBLIC_SPLITS}")
             print("          외부 환경에서 수집한 데이터만으로 처음부터 학습하려면 `--standalone` 옵션을 사용하세요.")
             return False
-        splits = json.load(open(base_splits_path, encoding="utf-8"))
+        splits = json.load(open(resolved_splits, encoding="utf-8"))
         # 2x upsample real live labeled pairs; keep frozen val/test untouched
         train_items = list(splits["train"]) + live_items + live_items
         val_items = splits["val"]
         test_items = splits["test"]
-        epochs = 2
-        lr = 1.5e-5
-        model_src = init_pt_dir
-        local_only = True
-        print(f"[retrain] 학습 데이터: base={len(splits['train'])} + live={len(live_items)}×2 -> {len(train_items)} | 동결 val={len(val_items)}, test={len(test_items)}")
+        if os.path.exists(init_pt_dir):
+            epochs = 2
+            lr = 1.5e-5
+            model_src = init_pt_dir
+            local_only = True
+            print(f"[retrain] 학습 데이터: base={len(splits['train'])} + live={len(live_items)}×2 -> {len(train_items)} | 동결 val={len(val_items)}, test={len(test_items)}")
+        else:
+            # First run on public base split without an existing PyTorch checkpoint
+            standalone_first_run = True
+            epochs = 4
+            lr = 3.5e-5
+            model_src = base_model
+            local_only = False
+            print(
+                f"[retrain] 공개 베이스 첫 학습: base={len(splits['train'])} + live={len(live_items)}×2 -> {len(train_items)} "
+                f"| 동결 val={len(val_items)}, test={len(test_items)} (base={base_model})"
+            )
 
     if dry_run:
         print("[retrain] DRY_RUN=1: 실제 학습/ONNX 변환/배포는 건너뜁니다.")
@@ -599,9 +621,10 @@ def run_incremental_train(
     onnx_auc = roc_auc_exact(y_test, onnx_probs)
     med_ms = float(np.median(lat_ms)) if lat_ms else 0.0
     if standalone_first_run:
-        print(f"[retrain] 후보 ONNX INT8 Test AUC={onnx_auc:.4f} (첫 standalone 기준 >=0.7000) | CPU4T med={med_ms:.2f}ms")
-        if onnx_auc < 0.70 or med_ms > 65.0:
-            print("[retrain] 첫 standalone 최소 기준 미통과! 기존 배포 모델을 유지합니다. (AUC <0.70 또는 지연 >65ms)")
+        min_auc = 0.70 if standalone else 0.78
+        print(f"[retrain] 후보 ONNX INT8 Test AUC={onnx_auc:.4f} (첫 학습 기준 >={min_auc:.2f}) | CPU4T med={med_ms:.2f}ms")
+        if onnx_auc < min_auc or med_ms > 65.0:
+            print(f"[retrain] 첫 학습 최소 기준 미통과! 기존 배포 모델을 유지합니다. (AUC <{min_auc:.2f} 또는 지연 >65ms)")
             return False
     else:
         prev_onnx_auc = float(state.get("last_onnx_auc", 0.8395))
