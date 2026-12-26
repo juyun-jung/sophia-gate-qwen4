@@ -17,40 +17,15 @@ use crate::logger::{
     LoggedToolCall, TraceRecord,
 };
 use crate::proxy::{
-    build_completion_body, build_continuation_prompt, compute_implicit_feedback, drain_sse_events,
-    estimate_delta_tokens, find_sse_event_end, format_reason_brief, forward_request_headers,
-    forward_response_headers, hash_last_user_prompt, reason_to_event, render_qwen_chatml_prompt,
-    AppState, ThinkEndSplitter,
+    build_completion_body, build_continuation_prompt, compute_implicit_feedback,
+    drain_named_sse_events, drain_sse_events, estimate_delta_tokens, format_reason_brief,
+    forward_request_headers, forward_response_headers, hash_last_user_prompt, reason_to_event,
+    render_qwen_chatml_prompt, AppState, ThinkEndSplitter,
 };
 use crate::tool_parser::{ParsedEvent, ToolCallStreamParser};
 
 fn anthropic_sse_bytes(event: &str, payload: &Value) -> Bytes {
     Bytes::from(format!("event: {event}\ndata: {payload}\n\n"))
-}
-
-/// Extract `(event_name, data_str)` pairs from an incrementally filled byte buffer,
-/// decoding UTF-8 only at complete SSE event boundaries so multi-byte characters
-/// split across HTTP chunks never get corrupted.
-fn drain_anthropic_sse_events(buffer: &mut Vec<u8>) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    while let Some((pos, sep_len)) = find_sse_event_end(buffer) {
-        let raw_bytes: Vec<u8> = buffer.drain(..pos + sep_len).collect();
-        let raw = String::from_utf8_lossy(&raw_bytes[..pos]);
-        let mut event_name = String::new();
-        let mut data_lines = Vec::new();
-        for line in raw.lines() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if let Some(rest) = line.strip_prefix("event:") {
-                event_name = rest.trim().to_string();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim_start());
-            }
-        }
-        if !data_lines.is_empty() {
-            out.push((event_name, data_lines.join("\n")));
-        }
-    }
-    out
 }
 
 /// Convert an Anthropic `/v1/messages` request body into an OpenAI-style payload
@@ -633,7 +608,7 @@ async fn run_gated_anthropic_stream(
         };
         sse_buf.extend_from_slice(&bytes);
 
-        for (event_name, data) in drain_anthropic_sse_events(&mut sse_buf) {
+        for (event_name, data) in drain_named_sse_events(&mut sse_buf) {
             let Ok(mut v) = serde_json::from_str::<Value>(&data) else {
                 let raw = format!("event: {event_name}\ndata: {data}\n\n");
                 if tx.send(Ok(Bytes::from(raw))).await.is_err() {

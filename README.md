@@ -74,7 +74,7 @@ Evaluated on frozen hold-out splits and a 46-trace streaming simulation (thresho
 - **APIs & agents supported**:
   - **OpenAI Chat Completions (`/v1/chat/completions`, streaming)** — protocol-compatible with OpenAI-style agents (e.g., OpenCode, Cline, Roo Code, Aider, Continue, Goose, OpenHands, Hermes; untested live).
   - **Anthropic Messages (`/v1/messages`, streaming)** — verified with **Claude Code CLI** (automatically rewrites `thinking.display` from `"omitted"` / `"updates"` to `"summarized"` so raw `thinking_delta` text is streamed to inspect).
-  - **OpenAI Responses API (`/v1/responses`)** — currently passed through without loop gating. **Codex CLI** users should configure `wire_api = "chat"` in `~/.codex/config.toml` to route requests through `/v1/chat/completions`.
+  - **OpenAI Responses API (`/v1/responses`, streaming)** — implemented for **Codex CLI** (matches Splash's `/v1/responses` dialect: monitors `response.reasoning_summary_text.delta` / `response.reasoning_text.delta`, supports `function_call` and `custom_tool_call` such as `apply_patch`, and passes through stateful `previous_response_id` requests unchanged; verified via automated e2e tests, not yet live-benchmarked with Codex CLI).
 - **Upstream server binaries**:
   - **Splash**: primary tested and fully supported.
   - **`llama.cpp` (`llama-server`)**: supports `/apply-template`, `/v1/completions`, and reasoning streaming (expected compatible; not directly benchmarked here).

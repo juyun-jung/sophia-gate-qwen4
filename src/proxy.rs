@@ -104,6 +104,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/messages", post(crate::anthropic::handle_messages))
+        .route("/v1/responses", post(crate::responses::handle_responses))
         .fallback(any(handle_passthrough))
         .with_state(state)
 }
@@ -429,6 +430,31 @@ pub(crate) fn find_sse_event_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Extract `(event_name, data_str)` pairs from an incrementally filled byte buffer,
+/// decoding UTF-8 only at complete SSE event boundaries so multi-byte characters
+/// split across HTTP chunks never get corrupted.
+pub(crate) fn drain_named_sse_events(buffer: &mut Vec<u8>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    while let Some((pos, sep_len)) = find_sse_event_end(buffer) {
+        let raw_bytes: Vec<u8> = buffer.drain(..pos + sep_len).collect();
+        let raw = String::from_utf8_lossy(&raw_bytes[..pos]);
+        let mut event_name = String::new();
+        let mut data_lines = Vec::new();
+        for line in raw.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(rest) = line.strip_prefix("event:") {
+                event_name = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start());
+            }
+        }
+        if !data_lines.is_empty() {
+            out.push((event_name, data_lines.join("\n")));
+        }
+    }
+    out
+}
+
 /// Extract SSE `data: ...` payloads from an incrementally filled byte buffer,
 /// decoding UTF-8 only at complete event boundaries so multi-byte characters
 /// split across HTTP chunks never get corrupted.
@@ -640,6 +666,7 @@ pub(crate) fn build_completion_body(
     let orig_max = request_body
         .get("max_tokens")
         .or_else(|| request_body.get("max_completion_tokens"))
+        .or_else(|| request_body.get("max_output_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(default_max_tokens);
     let rem_max = orig_max
@@ -696,7 +723,7 @@ pub(crate) fn build_continuation_prompt(rendered_prompt: &str, accumulated_reaso
 
 /// Send POST `/v1/completions` while emitting SSE comment keepalives (`: keepalive\n\n`)
 /// every 5s so OpenAI clients do not hit idle stream timeouts during long prefills.
-async fn send_openai_completion_with_keepalive(
+pub(crate) async fn send_openai_completion_with_keepalive(
     client: &reqwest::Client,
     url: &str,
     headers: reqwest::header::HeaderMap,

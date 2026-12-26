@@ -4,6 +4,7 @@ mod embedder;
 mod gate;
 mod logger;
 mod proxy;
+mod responses;
 mod tool_parser;
 mod verifier;
 
