@@ -694,6 +694,28 @@ pub(crate) fn build_continuation_prompt(rendered_prompt: &str, accumulated_reaso
     prompt
 }
 
+/// Send POST `/v1/completions` while emitting SSE comment keepalives (`: keepalive\n\n`)
+/// every 5s so OpenAI clients do not hit idle stream timeouts during long prefills.
+async fn send_openai_completion_with_keepalive(
+    client: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &Value,
+    tx: &mpsc::Sender<Result<Bytes, Infallible>>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut req_fut = Box::pin(client.post(url).headers(headers).json(body).send());
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.tick().await; // skip immediate first tick
+    loop {
+        tokio::select! {
+            res = &mut req_fut => return res,
+            _ = tick.tick() => {
+                let _ = tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await;
+            }
+        }
+    }
+}
+
 async fn run_gated_stream(
     state: AppState,
     fwd_headers: reqwest::header::HeaderMap,
@@ -991,13 +1013,14 @@ async fn run_gated_stream(
                     Some(state.config.pivot_presence_penalty),
                     generated_tokens,
                 );
-                let comp_resp = match state
-                    .client
-                    .post(&comp_url)
-                    .headers(fwd_headers.clone())
-                    .json(&comp_body)
-                    .send()
-                    .await
+                let comp_resp = match send_openai_completion_with_keepalive(
+                    &state.client,
+                    &comp_url,
+                    fwd_headers.clone(),
+                    &comp_body,
+                    &tx,
+                )
+                .await
                 {
                     Ok(r) if r.status().is_success() => r,
                     Ok(r) => {
@@ -1232,13 +1255,14 @@ async fn run_gated_stream(
                     None,
                     generated_tokens,
                 );
-                let comp_resp = match state
-                    .client
-                    .post(&comp_url)
-                    .headers(fwd_headers.clone())
-                    .json(&comp_body)
-                    .send()
-                    .await
+                let comp_resp = match send_openai_completion_with_keepalive(
+                    &state.client,
+                    &comp_url,
+                    fwd_headers.clone(),
+                    &comp_body,
+                    &tx,
+                )
+                .await
                 {
                     Ok(r) if r.status().is_success() => r,
                     Ok(r) => {

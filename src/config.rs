@@ -19,7 +19,12 @@ fn default_cache_dir() -> PathBuf {
 }
 
 fn default_verifier_model_dir() -> PathBuf {
-    default_cache_dir().join("models").join("deberta-v3-loop-v25")
+    let local = PathBuf::from("models").join("deberta-v3-loop-v25");
+    if local.join("model.onnx").exists() {
+        local
+    } else {
+        default_cache_dir().join("models").join("deberta-v3-loop-v25")
+    }
 }
 
 fn default_log_path() -> PathBuf {

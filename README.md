@@ -27,7 +27,7 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 
 ## Included Model (`v2.6` INT8 ONNX)
 
-Located at [`models/deberta-v3-loop-v25/`](models/deberta-v3-loop-v25/):
+Located at [`models/deberta-v3-loop-v25/`](models/deberta-v3-loop-v25/) *(the `v25` directory and `retrain_v25.py` script names are retained for backwards compatibility)*:
 - `model.onnx` (~83 MB, dynamic INT8 quantized)
 - `tokenizer.json` (~8.3 MB)
 - `config.json`, `export_meta.json`
@@ -54,10 +54,10 @@ Evaluated on frozen hold-out splits and a 46-trace streaming simulation (thresho
 | CPU Latency (4 threads, Apple Silicon) | `42.8 ms` median | Only runs on Stage-1 candidate blocks |
 
 ### Real-World Utility & Honest Limitations
-- **What it reliably does**: Cuts wasted tokens and latency on runaway thinking loops. In a partial live Qwen4 budget-hit replay benchmark (`N = 71` items that previously hit the `28,672`-token thinking budget), requests where `sophia-gate` triggered were significantly more likely to finish shorter (`<-1K` tokens: **`72.7%` vs `45.9%`**, Fisher `p = 0.030`) and much less likely to hit the budget ceiling again (**`24.2%` vs `54.1%`**, `p = 0.015`).
+- **What it reliably does**: Cuts wasted tokens and latency on runaway thinking loops. In a partial live Qwen4 budget-hit replay benchmark (`N = 79` items that previously hit the `28,672`-token thinking budget), requests where `sophia-gate` triggered (`n = 40`) had a median token change of **`-10,141`** (vs **`-152`** for non-triggered, `n = 39`), were significantly more likely to finish shorter (`<-1K` tokens: **`70.0%` vs `43.6%`**, Fisher `p = 0.024`), and were much less likely to hit the budget ceiling again (**`27.5%` vs `56.4%`**, `p = 0.012`).
 - **Known limitations & failure modes**:
   - **Not a magic accuracy booster**: On problems where the model lacks the knowledge to reach the right answer, breaking a loop saves compute and wait time rather than improving correctness.
-  - **No large-scale accuracy claim yet**: The live replay above covers `N = 71` budget-hit items, and the frozen `local_qwen4` test slice contains only `n = 18` pairs (`3` positives), so treat single-slice AUC numbers as directional rather than statistically tight.
+  - **No large-scale accuracy claim yet**: The live replay above covers `N = 79` budget-hit items, and the frozen `local_qwen4` test slice contains only `n = 18` pairs (`3` positives), so treat single-slice AUC numbers as directional rather than statistically tight.
   - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`2` hits for Soft Pivot, `3` hits for Hard Escape) mitigates this, but `Ord50 > 0.25` still flags `11 / 50` ordinary traces at the single-block level.
   - **INT8 quantization drift**: Dynamic INT8 quantization shifts borderline probabilities near `p ≈ 0.5` relative to PyTorch FP32 (and minor rounding differences can appear across ONNX Runtime versions), though extreme scores remain tightly aligned.
   - **Not tested outside reasoning-token streaming**: If an upstream model suppresses or omits raw thinking tokens, or does not support `/v1/completions` continuation, Stage 2 / Soft Pivot / Hard Escape cannot operate.
@@ -90,7 +90,7 @@ Evaluated on frozen hold-out splits and a 46-trace streaming simulation (thresho
 cargo build --release
 ```
 
-Run pointing at your local upstream server (e.g., port `8001`) and using the bundled `v2.6` model:
+Run pointing at your local upstream server (e.g., port `8001`). When run from the repository root, `./models/deberta-v3-loop-v25` is auto-detected (otherwise it falls back to `~/.cache/sophia-gate/models/deberta-v3-loop-v25`):
 
 ```bash
 ./target/release/sophia-gate \
@@ -213,7 +213,7 @@ Supported labeling modes (`--label-mode`):
 - `auto`: weak-supervision auto-labeling using implicit feedback and margin rules.
 - `import`: merges pre-labeled pairs from `~/.cache/sophia-gate/sophia_hard_pairs_labeled.jsonl`.
 
-The script performs a stratified train/val/test split, freezes the embeddings and bottom 4 layers, exports FP32 → dynamic INT8 ONNX, runs latency and AUC checks, backs up the previous model to `<deploy-dir>.prev`, and deploys the new `model.onnx`.
+Default mode uses the frozen `val`/`test` split in `data/splits_v25_public.json` (and `--standalone` creates its own stratified 80/10/10 split on its first run). Both modes freeze the embeddings and bottom 4 layers, export FP32 → dynamic INT8 ONNX, run latency and AUC checks, back up the previous model to `<deploy-dir>.prev`, and deploy the new `model.onnx`.
 
 ### 4. Delegating Labeling & Retraining to an AI Agent
 Most users do not want to label pairs manually. Once you have collected enough pairs in `~/.cache/sophia-gate/sophia_hard_pairs.jsonl`, you can ask an AI coding agent (Claude Code, Codex, Cursor, etc.) to blind-label them and run the retraining script for you. Example prompt:

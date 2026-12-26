@@ -41,7 +41,9 @@ MAX_LEN = 512
 
 
 def pair_key(rec: dict) -> str:
-    return f"{rec.get('session_id', '')}:{rec.get('block_idx', -1)}"
+    sid = rec.get("session_id") or ""
+    bidx = rec.get("block_idx")
+    return f"{sid}:{-1 if bidx is None else bidx}"
 
 
 def load_state(state_path: str) -> dict:
@@ -184,7 +186,7 @@ def auto_label_rule(rec: dict, conservative: bool = False):
 def label_pairs(good_recs: list, mode: str, import_path: str):
     if mode == "import":
         if not os.path.exists(import_path):
-            print(f"[retrain] 외부 라벨 파일이 없습니다: {import_path}", file=sys.stderr)
+            print(f"[retrain] External label file not found: {import_path}", file=sys.stderr)
             return []
         out = []
         with open(import_path, encoding="utf-8") as f:
@@ -195,7 +197,7 @@ def label_pairs(good_recs: list, mode: str, import_path: str):
                 obj = json.loads(line)
                 if obj.get("label") in (0, 1):
                     out.append(obj)
-        print(f"[retrain] 외부 라벨 파일에서 {len(out)}건 로드: {import_path}")
+        print(f"[retrain] Loaded {len(out)} labeled records from {import_path}")
         return out
 
     labeled = []
@@ -207,7 +209,7 @@ def label_pairs(good_recs: list, mode: str, import_path: str):
                 item["label"] = int(lbl)
                 item["label_source"] = tag
                 labeled.append(item)
-        print(f"[retrain] 약지도 자동 라벨링 완료: {len(labeled)}/{len(good_recs)}건 (pos={sum(x['label'] for x in labeled)})")
+        print(f"[retrain] Weak-supervision auto-labeling complete: {len(labeled)}/{len(good_recs)} (pos={sum(x['label'] for x in labeled)})")
         return labeled
 
     # Interactive semi-auto labeling
@@ -222,7 +224,7 @@ def label_pairs(good_recs: list, mode: str, import_path: str):
         else:
             needs_review.append(r)
 
-    print(f"[retrain] 고확신 자동 라벨링: {len(labeled)}건 / 수동 검토 대상: {len(needs_review)}건")
+    print(f"[retrain] Auto-labeled high-confidence pairs: {len(labeled)} / Manual review needed: {len(needs_review)}")
     for idx, r in enumerate(needs_review, 1):
         print("\n" + "-" * 72)
         print(
@@ -233,7 +235,7 @@ def label_pairs(good_recs: list, mode: str, import_path: str):
         print(f"  [MATCHED] {(r.get('matched_text') or '').replace(chr(10), ' ')[:260]}")
         print(f"  [CURRENT] {(r.get('current_text') or '').replace(chr(10), ' ')[:300]}")
         try:
-            ans = input("  판정 [1=루프 / 0=정상 / s=건너뛰기 / q=여기까지 저장 후 학습]: ").strip().lower()
+            ans = input("  Label [1=LOOP / 0=PROGRESS / s=skip / q=save and train now]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             ans = "q"
         if ans == "q":
@@ -346,7 +348,8 @@ def run_incremental_train(
     from torch.utils.data import DataLoader, Dataset
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-    live_items = []
+    live_by_key = {}
+    live_items_anon = []
     if os.path.exists(live_labeled_path):
         with open(live_labeled_path, encoding="utf-8") as f:
             for line in f:
@@ -355,7 +358,12 @@ def run_incremental_train(
                     continue
                 obj = json.loads(line)
                 if obj.get("label") in (0, 1):
-                    live_items.append(obj)
+                    pk = pair_key(obj)
+                    if pk == ":-1":
+                        live_items_anon.append(obj)
+                    else:
+                        live_by_key[pk] = obj
+    live_items = live_items_anon + list(live_by_key.values())
 
     standalone_first_run = False
     pending_standalone_splits = None
@@ -368,7 +376,7 @@ def run_incremental_train(
             used_keys = {pair_key(x) for x in (splits["train"] + val_items + test_items)}
             new_live = [x for x in live_items if pair_key(x) not in used_keys]
             if not new_live and not dry_run:
-                print("[retrain] frozen split 외 신규 라벨 데이터가 없습니다.")
+                print("[retrain] No new labeled pairs found beyond the frozen standalone split.")
                 return False
             train_items = list(splits["train"]) + new_live + new_live
             epochs = 2
@@ -376,8 +384,8 @@ def run_incremental_train(
             model_src = init_pt_dir
             local_only = True
             print(
-                f"[retrain] standalone 증분 학습: base_train={len(splits['train'])} + new_live={len(new_live)}×2 -> {len(train_items)} "
-                f"| 동결 val={len(val_items)}, test={len(test_items)}"
+                f"[retrain] Standalone incremental train: base_train={len(splits['train'])} + new_live={len(new_live)}x2 -> {len(train_items)} "
+                f"| frozen val={len(val_items)}, test={len(test_items)}"
             )
         else:
             # 1st standalone run: zero-base fine-tune from public HF NLI model
@@ -385,14 +393,14 @@ def run_incremental_train(
             n_neg = sum(1 for x in live_items if int(x["label"]) == 0)
             if len(live_items) < min_standalone and not dry_run:
                 print(
-                    f"[retrain] 첫 --standalone 학습에는 최소 {min_standalone}건의 라벨 데이터가 필요합니다 "
-                    f"(현재 {len(live_items)}건; 안정적 성능을 위해 500~1,000건 권장)."
+                    f"[retrain] First --standalone run requires at least {min_standalone} labeled pairs "
+                    f"(found {len(live_items)}; 500-1,000 recommended for stable generalization)."
                 )
                 return False
             if (n_pos < min_class_count or n_neg < min_class_count) and not dry_run:
                 print(
-                    f"[retrain] 첫 --standalone 학습에는 클래스별 최소 {min_class_count}건이 필요합니다 "
-                    f"(현재 PROGRESS={n_neg}, LOOP={n_pos})."
+                    f"[retrain] First --standalone run requires at least {min_class_count} pairs per class "
+                    f"(found PROGRESS={n_neg}, LOOP={n_pos})."
                 )
                 return False
             train_items, val_items, test_items = build_standalone_splits(live_items)
@@ -407,7 +415,7 @@ def run_incremental_train(
             model_src = base_model
             local_only = False
             print(
-                f"[retrain] 첫 standalone 학습 데이터: train={len(train_items)} / val={len(val_items)} / test={len(test_items)} "
+                f"[retrain] First standalone train: train={len(train_items)} / val={len(val_items)} / test={len(test_items)} "
                 f"(PROGRESS={n_neg}, LOOP={n_pos}, base={base_model})"
             )
     else:
@@ -415,12 +423,12 @@ def run_incremental_train(
             resolved_splits = base_splits_path
         elif os.path.exists(REPO_PUBLIC_SPLITS):
             resolved_splits = REPO_PUBLIC_SPLITS
-            print(f"[retrain] 공개 베이스 데이터셋 사용: {resolved_splits}")
+            print(f"[retrain] Using bundled public base dataset: {resolved_splits}")
         else:
-            print("[retrain] 기본 증분 학습에 필요한 base split을 찾지 못했습니다.")
+            print("[retrain] Could not find a base split file for incremental training.")
             print(f"          base_splits={base_splits_path}")
             print(f"          public_splits={REPO_PUBLIC_SPLITS}")
-            print("          외부 환경에서 수집한 데이터만으로 처음부터 학습하려면 `--standalone` 옵션을 사용하세요.")
+            print("          Pass --standalone to train purely from your own labeled pairs.")
             return False
         splits = json.load(open(resolved_splits, encoding="utf-8"))
         # 2x upsample real live labeled pairs; keep frozen val/test untouched
@@ -432,7 +440,7 @@ def run_incremental_train(
             lr = 1.5e-5
             model_src = init_pt_dir
             local_only = True
-            print(f"[retrain] 학습 데이터: base={len(splits['train'])} + live={len(live_items)}×2 -> {len(train_items)} | 동결 val={len(val_items)}, test={len(test_items)}")
+            print(f"[retrain] Training data: base={len(splits['train'])} + live={len(live_items)}x2 -> {len(train_items)} | frozen val={len(val_items)}, test={len(test_items)}")
         else:
             # First run on public base split without an existing PyTorch checkpoint
             standalone_first_run = True
@@ -441,16 +449,16 @@ def run_incremental_train(
             model_src = base_model
             local_only = False
             print(
-                f"[retrain] 공개 베이스 첫 학습: base={len(splits['train'])} + live={len(live_items)}×2 -> {len(train_items)} "
-                f"| 동결 val={len(val_items)}, test={len(test_items)} (base={base_model})"
+                f"[retrain] First run on public base: base={len(splits['train'])} + live={len(live_items)}x2 -> {len(train_items)} "
+                f"| frozen val={len(val_items)}, test={len(test_items)} (base={base_model})"
             )
 
     if dry_run:
-        print("[retrain] DRY_RUN=1: 실제 학습/ONNX 변환/배포는 건너뜁니다.")
+        print("[retrain] DRY_RUN=1: skipping training, ONNX export, and deployment.")
         return True
 
     if check_splash_running():
-        print("[retrain] 경고: Splash(:8001)가 실행 중입니다. 메모리 여유를 위해 bs=2/grad_accum=8 및 OOM 시 CPU 폴백을 사용합니다.")
+        print("[retrain] Warning: upstream (:8001) is running; using bs=2/grad_accum=8 with CPU OOM fallback.")
 
     def _load_model():
         m = AutoModelForSequenceClassification.from_pretrained(model_src, local_files_only=local_only)
@@ -544,7 +552,7 @@ def run_incremental_train(
         train_on(device)
     except RuntimeError as e:
         if device.type == "mps" and "out of memory" in str(e).lower():
-            print("[retrain] MPS OOM -> CPU로 자동 폴백해 학습합니다.")
+            print("[retrain] MPS OOM detected; falling back to CPU.")
             gc.collect()
             torch.mps.empty_cache()
             model = _load_model()
@@ -560,7 +568,7 @@ def run_incremental_train(
     y_test = [int(x["label"]) for x in test_items]
     pt_probs = predict(model, test_items, torch.device("cpu"))
     pt_auc = roc_auc_exact(y_test, pt_probs)
-    print(f"[retrain] 후보 PyTorch Test AUC={pt_auc:.4f}")
+    print(f"[retrain] Candidate PyTorch Test AUC={pt_auc:.4f}")
 
     # Export ONNX FP32 -> dynamic INT8 (full)
     stage_dir = os.path.join(BASE_DIR, "training", "candidate_export")
@@ -622,15 +630,15 @@ def run_incremental_train(
     med_ms = float(np.median(lat_ms)) if lat_ms else 0.0
     if standalone_first_run:
         min_auc = 0.70 if standalone else 0.78
-        print(f"[retrain] 후보 ONNX INT8 Test AUC={onnx_auc:.4f} (첫 학습 기준 >={min_auc:.2f}) | CPU4T med={med_ms:.2f}ms")
+        print(f"[retrain] Candidate ONNX INT8 Test AUC={onnx_auc:.4f} (min >={min_auc:.2f}) | CPU4T med={med_ms:.2f}ms")
         if onnx_auc < min_auc or med_ms > 65.0:
-            print(f"[retrain] 첫 학습 최소 기준 미통과! 기존 배포 모델을 유지합니다. (AUC <{min_auc:.2f} 또는 지연 >65ms)")
+            print(f"[retrain] Initial threshold check failed; keeping existing model (AUC <{min_auc:.2f} or latency >65ms).")
             return False
     else:
         prev_onnx_auc = float(state.get("last_onnx_auc", 0.8395))
-        print(f"[retrain] 후보 ONNX INT8 Test AUC={onnx_auc:.4f} (기존 {prev_onnx_auc:.4f}) | CPU4T med={med_ms:.2f}ms")
+        print(f"[retrain] Candidate ONNX INT8 Test AUC={onnx_auc:.4f} (prev {prev_onnx_auc:.4f}) | CPU4T med={med_ms:.2f}ms")
         if onnx_auc < prev_onnx_auc - 0.005 or med_ms > 65.0:
-            print("[retrain] 회귀 가드 미통과! 기존 배포 모델을 유지합니다. (AUC 하락 >0.005 또는 지연 >65ms)")
+            print("[retrain] Regression guard failed; keeping existing model (AUC drop >0.005 or latency >65ms).")
             return False
 
     # Backup existing model and deploy atomically
@@ -648,7 +656,7 @@ def run_incremental_train(
         os.makedirs(os.path.dirname(standalone_splits_path), exist_ok=True)
         with open(standalone_splits_path, "w", encoding="utf-8") as f:
             json.dump(pending_standalone_splits, f, ensure_ascii=False)
-        print(f"[retrain] 동결 standalone split 저장됨: {standalone_splits_path} (이후 실행은 자동 증분 학습)")
+        print(f"[retrain] Saved frozen standalone split: {standalone_splits_path} (future runs use incremental mode)")
     for fn in ("tokenizer.json", "config.json"):
         src = os.path.join(init_pt_dir, fn)
         if os.path.exists(src):
@@ -662,7 +670,7 @@ def run_incremental_train(
     }
     with open(os.path.join(deploy_dir, "export_meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
-    print(f"[retrain] 배포 완료! {deploy_dir} (기존 백업: {prev_dir})")
+    print(f"[retrain] Deployed to {deploy_dir} (previous backup: {prev_dir})")
     state["last_test_auc"] = round(pt_auc, 4)
     state["last_onnx_auc"] = round(onnx_auc, 4)
     return True
@@ -700,12 +708,12 @@ def main():
         return
 
     print("===========================================================")
-    print(" sophia-gate DeBERTa-v3 v2.5 증분 재학습")
-    print(f" 신규 양질 사례: {st['NEW_GOOD']}건 (임계치 {st['THRESHOLD']}건) | 불확실={st['NEW_UNCERTAIN']} 개입={st['NEW_INTERVENTION']} 고재방문={st['NEW_HIGHREV']}")
+    print(" sophia-gate DeBERTa-v3 loop verifier retraining")
+    print(f" New candidate pairs: {st['NEW_GOOD']} (threshold {st['THRESHOLD']}) | uncertain={st['NEW_UNCERTAIN']} intervention={st['NEW_INTERVENTION']} high_rev={st['NEW_HIGHREV']}")
     print("===========================================================")
 
     if st["NEW_GOOD"] == 0 and not args.mark_done and not args.dry_run:
-        print("[retrain] 아직 새로 수집된 양질 사례가 없습니다.")
+        print("[retrain] No new candidate pairs available yet.")
         return
 
     state = st["state"]
@@ -717,31 +725,50 @@ def main():
         state["trained_pair_count"] = st["TOTAL_LINES"]
         state["last_retrain_ts"] = datetime.now(timezone.utc).isoformat()
         save_state(args.state_file, state)
-        print(f"[retrain] 상태 갱신 완료 (trained_pair_count={state['trained_pair_count']})")
+        print(f"[retrain] State updated (trained_pair_count={state['trained_pair_count']})")
         return
 
     mode = args.label_mode
     if mode is None:
-        print("  1) 반자동 라벨링 (추천 · 고확신 자동 + 애매한 건만 확인)")
-        print("  2) 약지도 자동 라벨링 (무인 · 암묵 피드백 + 마진 규칙)")
-        print("  3) 외부 라벨 파일 병합 (sophia_hard_pairs_labeled.jsonl)")
-        print("  q) 취소")
-        choice = input("선택 [1/2/3/q, 기본 1]: ").strip().lower()
+        print("  1) Semi-auto labeling (recommended: auto high-confidence, review borderline)")
+        print("  2) Weak-supervision auto-labeling (unattended rule-based)")
+        print("  3) Import external labeled file (sophia_hard_pairs_labeled.jsonl)")
+        print("  q) Cancel")
+        choice = input("Choice [1/2/3/q, default 1]: ").strip().lower()
         if choice == "q":
-            print("[retrain] 취소했습니다. 다음 실행 시에도 재학습 안내가 계속 표시됩니다.")
+            print("[retrain] Cancelled.")
             return
         mode = {"2": "auto", "3": "import"}.get(choice, "interactive")
 
     labeled = label_pairs(st["good_recs"], mode, args.import_path)
     if not labeled and not args.dry_run:
-        print("[retrain] 라벨링된 신규 사례가 없어 재학습을 중단합니다.")
+        print("[retrain] No labeled pairs available; aborting.")
         return
 
-    if not args.dry_run:
+    if not args.dry_run and labeled:
         os.makedirs(os.path.dirname(args.live_labeled), exist_ok=True)
+        existing_keys = set()
+        if os.path.exists(args.live_labeled):
+            with open(args.live_labeled, encoding="utf-8") as ef:
+                for line in ef:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        existing_keys.add(pair_key(json.loads(line)))
+                    except Exception:
+                        continue
+        appended = 0
         with open(args.live_labeled, "a", encoding="utf-8") as f:
             for item in labeled:
+                pk = pair_key(item)
+                if pk != ":-1" and pk in existing_keys:
+                    continue
+                if pk != ":-1":
+                    existing_keys.add(pk)
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")
+                appended += 1
+        print(f"[retrain] Appended {appended} new deduplicated records to {args.live_labeled} (skipped {len(labeled) - appended} duplicates)")
 
     ok = run_incremental_train(
         args.base_splits, args.init_pt, args.live_labeled,
@@ -761,9 +788,9 @@ def main():
         state["trained_pair_count"] = st["TOTAL_LINES"]
         state["last_retrain_ts"] = datetime.now(timezone.utc).isoformat()
         save_state(args.state_file, state)
-        print(f"[retrain] 완료! retrain_state.json 갱신됨 (trained_pair_count={state['trained_pair_count']}).")
+        print(f"[retrain] Done. Updated retrain_state.json (trained_pair_count={state['trained_pair_count']}).")
     elif not ok:
-        print("[retrain] 재학습이 배포되지 않아 retrain_state.json은 갱신하지 않았습니다.")
+        print("[retrain] Model was not deployed; retrain_state.json left unchanged.")
 
 
 if __name__ == "__main__":
