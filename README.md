@@ -13,6 +13,16 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 
 ---
 
+## At a Glance
+
+- **Token savings**: Minimal intervention on normal requests; on looping requests, median reduction of **~10K tokens (25–70%)** *(live replay `N=79`: budget re-hit rate `56.4% → 27.5%`; extreme-loop simulation `67.8%` saved)*.
+- **Loop prevention rate**: Extreme loops **`94.1%`**, severe loops **`85.0%`**, all loops **`69.2%`** *(or **`84.6%`** including Soft Pivot)*.
+- **False-positive rate**: **`0%` (`0/20`)** on Hard Escape in the 46-trace streaming test *(intervenes only after repeated confirmation, not on a single spike)*.
+
+*(Indicative estimates from small samples: 46-trace streaming test and `N=79` live replay.)*
+
+---
+
 ## Included Model (`v2.6` INT8 ONNX)
 
 Located at [`models/deberta-v3-loop-v25/`](models/deberta-v3-loop-v25/):
