@@ -37,7 +37,7 @@ pub struct AppState {
     pub embedder: Arc<dyn Embedder>,
     pub verifier: Option<Arc<dyn LoopVerifier>>,
     pub client: reqwest::Client,
-    pub live_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    pub live_tx: Option<tokio::sync::mpsc::Sender<String>>,
     pub last_req: Arc<std::sync::Mutex<Option<LastRequestMeta>>>,
 }
 
@@ -364,6 +364,28 @@ fn sse_data_bytes(payload: &str) -> Bytes {
     Bytes::from(format!("data: {payload}\n\n"))
 }
 
+fn make_usage_chunk_json(
+    id: &str,
+    created: u64,
+    model: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> String {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.saturating_add(completion_tokens)
+        }
+    })
+    .to_string()
+}
+
 fn make_chunk_json(id: &str, created: u64, model: &str, delta: Value, finish_reason: Value) -> String {
     json!({
         "id": id,
@@ -386,12 +408,35 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Extract SSE `data: ...` lines from an incrementally filled buffer.
-pub(crate) fn drain_sse_events(buffer: &mut String) -> Vec<String> {
+/// Find the earliest SSE event terminator (`\n\n` or `\r\n\r\n`) in raw bytes.
+/// Returns `(content_end_offset, separator_len)`.
+pub(crate) fn find_sse_event_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract SSE `data: ...` payloads from an incrementally filled byte buffer,
+/// decoding UTF-8 only at complete event boundaries so multi-byte characters
+/// split across HTTP chunks never get corrupted.
+pub(crate) fn drain_sse_events(buffer: &mut Vec<u8>) -> Vec<String> {
     let mut events = Vec::new();
-    while let Some(pos) = buffer.find("\n\n") {
-        let raw_event = buffer[..pos].to_string();
-        buffer.drain(..pos + 2);
+    while let Some((pos, sep_len)) = find_sse_event_end(buffer) {
+        let raw_bytes: Vec<u8> = buffer.drain(..pos + sep_len).collect();
+        let raw_event = String::from_utf8_lossy(&raw_bytes[..pos]);
         let mut data_lines = Vec::new();
         for line in raw_event.lines() {
             let line = line.strip_suffix('\r').unwrap_or(line);
@@ -676,11 +721,17 @@ async fn run_gated_stream(
     let mut chunk_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let mut created = now_unix_secs();
     let mut inline_think_open = false;
-    let mut sse_buf = String::new();
+    let mut sse_buf: Vec<u8> = Vec::new();
     let mut byte_stream = upstream_resp.bytes_stream();
     let mut interventions: Vec<InterventionEvent> = Vec::new();
     let mut pending_decision: Option<GateDecision> = None;
     let mut live_header_sent = false;
+    let mut client_aborted = false;
+    let include_usage = request_body
+        .pointer("/stream_options/include_usage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut prompt_tokens: u64 = 0;
     let thinking_budget: Option<u64> = request_body
         .get("thinking_token_budget")
         .and_then(|v| v.as_u64())
@@ -696,22 +747,20 @@ async fn run_gated_stream(
                 break;
             }
         };
-        let text = String::from_utf8_lossy(&bytes);
-        if text.contains('\r') {
-            sse_buf.push_str(&text.replace("\r\n", "\n"));
-        } else {
-            sse_buf.push_str(&text);
-        }
+        sse_buf.extend_from_slice(&bytes);
 
         for data in drain_sse_events(&mut sse_buf) {
             if data.trim() == "[DONE]" {
-                let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
+                if tx.send(Ok(sse_data_bytes("[DONE]"))).await.is_err() {
+                    client_aborted = true;
+                }
                 break 'outer;
             }
 
             let Ok(chunk_json) = serde_json::from_str::<Value>(&data) else {
                 if tx.send(Ok(sse_data_bytes(&data))).await.is_err() {
-                    return;
+                    client_aborted = true;
+                    break 'outer;
                 }
                 continue;
             };
@@ -730,9 +779,18 @@ async fn run_gated_stream(
 
             if tx.send(Ok(sse_data_bytes(&data))).await.is_err() {
                 debug!("client disconnected mid-stream");
-                return;
+                client_aborted = true;
+                break 'outer;
             }
 
+            if let Some(pt) = chunk_json
+                .pointer("/usage/prompt_tokens")
+                .and_then(|v| v.as_u64())
+            {
+                if pt > prompt_tokens {
+                    prompt_tokens = pt;
+                }
+            }
             if let Some(comp_tok) = chunk_json
                 .pointer("/usage/completion_tokens")
                 .and_then(|v| v.as_u64())
@@ -781,11 +839,13 @@ async fn run_gated_stream(
                     live_emit(&state.live_tx, &format!("\n\n=== [{ts}] {model} (openai) ===\n"));
                 }
                 live_emit(&state.live_tx, &piece);
-                let decision = gate.push_reasoning_with_verifier(
+                let decision = TwoStageGate::push_reasoning_async(
+                    &mut gate,
                     &piece,
-                    state.embedder.as_ref(),
-                    state.verifier.as_deref(),
-                );
+                    &state.embedder,
+                    &state.verifier,
+                )
+                .await;
                 if !matches!(decision, GateDecision::Continue) {
                     pending_decision = Some(decision);
                     break 'outer;
@@ -796,8 +856,8 @@ async fn run_gated_stream(
 
     drop(byte_stream);
 
-    // No intervention triggered on initial stream
-    if pending_decision.is_none() {
+    // No intervention triggered on initial stream (including mid-stream client aborts)
+    if pending_decision.is_none() || client_aborted {
         let should_log_hard = state.config.log_uncertain;
         let should_log_trace = state.config.log_all && !gate.accumulated_reasoning.is_empty();
         if should_log_hard || should_log_trace {
@@ -806,7 +866,7 @@ async fn run_gated_stream(
             let feedback = compute_implicit_feedback(
                 &state.last_req,
                 prompt_hash,
-                tx.is_closed(),
+                client_aborted || tx.is_closed(),
                 had_intervention,
             );
             if should_log_hard {
@@ -873,7 +933,7 @@ async fn run_gated_stream(
     let mut hard_escape_reason: Option<String> = None;
 
     // Loop handles 0..=max_pivots Soft Pivots and at most 1 Hard Escape
-    while let Some(decision) = pending_decision.take() {
+    'intervene: while let Some(decision) = pending_decision.take() {
         match decision {
             GateDecision::Continue => break,
             GateDecision::SoftPivot {
@@ -908,7 +968,8 @@ async fn run_gated_stream(
                     Value::Null,
                 );
                 if tx.send(Ok(sse_data_bytes(&notice_chunk))).await.is_err() {
-                    return;
+                    client_aborted = true;
+                    break 'intervene;
                 }
 
                 // Build continuation prompt with pivot text and elevated presence_penalty (Item 5)
@@ -952,7 +1013,7 @@ async fn run_gated_stream(
                         );
                         let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
                         let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
-                        return;
+                        break 'intervene;
                     }
                     Err(e) => {
                         warn!("soft pivot /v1/completions failed: {e}");
@@ -965,13 +1026,13 @@ async fn run_gated_stream(
                         );
                         let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
                         let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
-                        return;
+                        break 'intervene;
                     }
                 };
 
                 let mut splitter = ThinkEndSplitter::new();
-                let mut parser = ToolCallStreamParser::new();
-                let mut comp_sse_buf = String::new();
+                let mut parser = ToolCallStreamParser::with_tools(tools.as_ref());
+                let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut escalated = false;
 
@@ -983,12 +1044,7 @@ async fn run_gated_stream(
                             break;
                         }
                     };
-                    let text = String::from_utf8_lossy(&bytes);
-                    if text.contains('\r') {
-                        comp_sse_buf.push_str(&text.replace("\r\n", "\n"));
-                    } else {
-                        comp_sse_buf.push_str(&text);
-                    }
+                    comp_sse_buf.extend_from_slice(&bytes);
 
                     for data in drain_sse_events(&mut comp_sse_buf) {
                         if data.trim() == "[DONE]" {
@@ -1018,13 +1074,16 @@ async fn run_gated_stream(
                                 Value::Null,
                             );
                             if tx.send(Ok(sse_data_bytes(&rc))).await.is_err() {
-                                return;
+                                client_aborted = true;
+                                break 'intervene;
                             }
-                            let next_d = gate.push_reasoning_with_verifier(
+                            let next_d = TwoStageGate::push_reasoning_async(
+                                &mut gate,
                                 &r_part,
-                                state.embedder.as_ref(),
-                                state.verifier.as_deref(),
-                            );
+                                &state.embedder,
+                                &state.verifier,
+                            )
+                            .await;
                             if !matches!(next_d, GateDecision::Continue) {
                                 pending_decision = Some(next_d);
                                 escalated = true;
@@ -1063,7 +1122,8 @@ async fn run_gated_stream(
                             )
                             .await
                             {
-                                return;
+                                client_aborted = true;
+                                break 'intervene;
                             }
                         }
                     }
@@ -1076,6 +1136,7 @@ async fn run_gated_stream(
 
                 let (tail_r, _) = splitter.flush();
                 if !tail_r.is_empty() {
+                    generated_tokens += estimate_delta_tokens(&tail_r);
                     let rc = make_chunk_json(
                         &chunk_id,
                         created,
@@ -1083,7 +1144,10 @@ async fn run_gated_stream(
                         json!({ "reasoning_content": tail_r }),
                         Value::Null,
                     );
-                    let _ = tx.send(Ok(sse_data_bytes(&rc))).await;
+                    if tx.send(Ok(sse_data_bytes(&rc))).await.is_err() {
+                        client_aborted = true;
+                        break 'intervene;
+                    }
                 }
                 let remaining = parser.flush();
                 if !emit_parsed_events(
@@ -1098,7 +1162,8 @@ async fn run_gated_stream(
                 )
                 .await
                 {
-                    return;
+                    client_aborted = true;
+                    break 'intervene;
                 }
 
                 let finish_reason = if escaped_tool_calls.is_empty() {
@@ -1108,6 +1173,10 @@ async fn run_gated_stream(
                 };
                 let final_chunk = make_chunk_json(&chunk_id, created, &model, json!({}), json!(finish_reason));
                 let _ = tx.send(Ok(sse_data_bytes(&final_chunk))).await;
+                if include_usage {
+                    let usage_chunk = make_usage_chunk_json(&chunk_id, created, &model, prompt_tokens, generated_tokens);
+                    let _ = tx.send(Ok(sse_data_bytes(&usage_chunk))).await;
+                }
                 let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
                 break;
             }
@@ -1143,7 +1212,8 @@ async fn run_gated_stream(
                     Value::Null,
                 );
                 if tx.send(Ok(sse_data_bytes(&notice_chunk))).await.is_err() {
-                    return;
+                    client_aborted = true;
+                    break 'intervene;
                 }
 
                 let continuation_prompt = build_continuation_prompt(
@@ -1151,6 +1221,7 @@ async fn run_gated_stream(
                     &gate.accumulated_reasoning,
                     &state.config.escape_text,
                 );
+                generated_tokens += estimate_delta_tokens(&state.config.escape_text);
 
                 // Keep original presence_penalty for final answer generation
                 let comp_body = build_completion_body(
@@ -1183,7 +1254,7 @@ async fn run_gated_stream(
                         );
                         let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
                         let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
-                        return;
+                        break 'intervene;
                     }
                     Err(e) => {
                         warn!("continuation /v1/completions failed: {e}");
@@ -1196,12 +1267,12 @@ async fn run_gated_stream(
                         );
                         let _ = tx.send(Ok(sse_data_bytes(&err_chunk))).await;
                         let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
-                        return;
+                        break 'intervene;
                     }
                 };
 
-                let mut parser = ToolCallStreamParser::new();
-                let mut comp_sse_buf = String::new();
+                let mut parser = ToolCallStreamParser::with_tools(tools.as_ref());
+                let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
 
                 while let Some(item) = comp_stream.next().await {
@@ -1212,12 +1283,7 @@ async fn run_gated_stream(
                             break;
                         }
                     };
-                    let text = String::from_utf8_lossy(&bytes);
-                    if text.contains('\r') {
-                        comp_sse_buf.push_str(&text.replace("\r\n", "\n"));
-                    } else {
-                        comp_sse_buf.push_str(&text);
-                    }
+                    comp_sse_buf.extend_from_slice(&bytes);
 
                     for data in drain_sse_events(&mut comp_sse_buf) {
                         if data.trim() == "[DONE]" {
@@ -1233,6 +1299,7 @@ async fn run_gated_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        generated_tokens += estimate_delta_tokens(piece);
                         let events = parser.push(piece);
                         if !emit_parsed_events(
                             events,
@@ -1246,7 +1313,8 @@ async fn run_gated_stream(
                         )
                         .await
                         {
-                            return;
+                            client_aborted = true;
+                            break 'intervene;
                         }
                     }
                 }
@@ -1264,7 +1332,8 @@ async fn run_gated_stream(
                 )
                 .await
                 {
-                    return;
+                    client_aborted = true;
+                    break 'intervene;
                 }
 
                 let finish_reason = if escaped_tool_calls.is_empty() {
@@ -1274,6 +1343,10 @@ async fn run_gated_stream(
                 };
                 let final_chunk = make_chunk_json(&chunk_id, created, &model, json!({}), json!(finish_reason));
                 let _ = tx.send(Ok(sse_data_bytes(&final_chunk))).await;
+                if include_usage {
+                    let usage_chunk = make_usage_chunk_json(&chunk_id, created, &model, prompt_tokens, generated_tokens);
+                    let _ = tx.send(Ok(sse_data_bytes(&usage_chunk))).await;
+                }
                 let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
                 break;
             }
@@ -1289,7 +1362,7 @@ async fn run_gated_stream(
         let feedback = compute_implicit_feedback(
             &state.last_req,
             prompt_hash,
-            tx.is_closed(),
+            client_aborted || tx.is_closed(),
             had_intervention,
         );
         if should_log_hard {
@@ -1657,6 +1730,7 @@ mod tests {
             .json(&json!({
                 "model": "local/test",
                 "stream": true,
+                "stream_options": { "include_usage": true },
                 "messages": [{"role": "user", "content": "list home dir"}]
             }))
             .send()
@@ -1669,6 +1743,8 @@ mod tests {
         assert!(raw_sse.contains("Running tool."));
         assert!(raw_sse.contains("\"name\":\"list_dir\""));
         assert!(raw_sse.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(raw_sse.contains("\"completion_tokens\":"));
+        assert!(!raw_sse.contains("\"completion_tokens\":0"));
         assert!(raw_sse.contains("data: [DONE]"));
 
         let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
@@ -1951,6 +2027,118 @@ mod tests {
         let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
         let rec: Value = serde_json::from_str(log_content.trim()).unwrap();
         assert_eq!(rec["trigger_reason"], "thinking_budget_exhausted");
+        let _ = tokio::fs::remove_file(&log_path).await;
+    }
+
+    #[test]
+    fn drain_sse_events_preserves_split_utf8_multibyte() {
+        let full = "data: {\"text\":\"한글 테스트\"}\n\n";
+        let bytes = full.as_bytes();
+        // Split right inside the 3-byte UTF-8 sequence for '한'
+        let pos = full.find("한").unwrap() + 1;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&bytes[..pos]);
+        assert!(drain_sse_events(&mut buf).is_empty());
+        buf.extend_from_slice(&bytes[pos..]);
+        let evs = drain_sse_events(&mut buf);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0], "{\"text\":\"한글 테스트\"}");
+        assert!(!evs[0].contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn client_abort_logs_hard_pair_with_aborted_feedback() {
+        let hp_path = std::env::temp_dir().join(format!(
+            "sophia_abort_hp_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_abort_trace_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        struct FixedLoopVerifier;
+        impl LoopVerifier for FixedLoopVerifier {
+            fn score_loop(&self, _input: &crate::verifier::VerifyInput<'_>) -> anyhow::Result<f32> {
+                Ok(0.45) // uncertain_band -> collected as hard pair without triggering Hard Escape
+            }
+        }
+
+        async fn mock_chat_stream_slow() -> Response {
+            let b0 = "Checking the equation steps and verifying the intermediate algebraic identity carefully.\n";
+            let b1 = "Wait, checking the equation steps and verifying the intermediate algebraic identity carefully.\n";
+            let b2 = "Wait, checking the equation steps and verifying the intermediate algebraic identity carefully.\n";
+            let b3 = "Wait, checking the equation steps and verifying the intermediate algebraic identity carefully.\n";
+            let s = futures::stream::iter(vec![
+                Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", json!({"id":"a1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":b0},"finish_reason":null}]})))),
+                Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", json!({"id":"a1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":b1},"finish_reason":null}]})))),
+                Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", json!({"id":"a1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":b2},"finish_reason":null}]})))),
+                Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", json!({"id":"a1","created":1,"model":"local/t","choices":[{"index":0,"delta":{"reasoning_content":b3},"finish_reason":null}]})))),
+            ])
+            .then(|item| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                item
+            });
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }
+
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_chat_stream_slow));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
+
+        let mut cfg = test_config(format!("http://{mock_addr}"), log_path.clone(), 1);
+        cfg.verifier = true;
+        cfg.no_verifier = false;
+        cfg.log_uncertain = true;
+        cfg.hard_pairs_path = hp_path.clone();
+        cfg.stage1_revisit_min = 1;
+        cfg.verifier_soft_hits = 10;
+        cfg.verifier_hard_hits = 10;
+        cfg.safetynet_streak = 10;
+
+        let upstream_resp = reqwest::Client::new()
+            .post(format!("http://{mock_addr}/v1/chat/completions"))
+            .json(&json!({"model":"local/t","stream":true,"messages":[]}))
+            .send()
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+        let state = AppState {
+            config: Arc::new(cfg),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: Some(Arc::new(FixedLoopVerifier)),
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let task = tokio::spawn(run_gated_stream(
+            state,
+            reqwest::header::HeaderMap::new(),
+            json!({"model":"local/t","stream":true,"messages":[{"role":"user","content":"solve"}]}),
+            None,
+            upstream_resp,
+            tx,
+        ));
+        let mut rx = rx;
+        // Receive the first three chunks (so b0+b1 are already finalized & scored into a hard pair),
+        // then drop rx before b3 arrives so the server hits a mid-stream send failure.
+        let _ = rx.recv().await;
+        let _ = rx.recv().await;
+        let _ = rx.recv().await;
+        drop(rx);
+        task.await.unwrap();
+
+        let content = tokio::fs::read_to_string(&hp_path).await.unwrap();
+        assert!(!content.trim().is_empty(), "expected hard pair logged on client abort");
+        let rec: Value = serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        assert_eq!(rec["implicit_feedback"], "client_aborted");
+        let _ = tokio::fs::remove_file(&hp_path).await;
         let _ = tokio::fs::remove_file(&log_path).await;
     }
 }

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -21,11 +23,47 @@ pub enum ParsedEvent {
 pub struct ToolCallStreamParser {
     buf: String,
     in_tool: bool,
+    param_types: HashMap<(String, String), String>,
 }
 
 impl ToolCallStreamParser {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a parser aware of declared tool parameter types from either OpenAI
+    /// (`function.name` + `function.parameters.properties`) or Anthropic
+    /// (`name` + `input_schema.properties`) tool schemas.
+    pub fn with_tools(tools: Option<&Value>) -> Self {
+        let mut param_types = HashMap::new();
+        if let Some(arr) = tools.and_then(|v| v.as_array()) {
+            for t in arr {
+                let (name, props) = if let Some(fn_obj) = t.get("function") {
+                    (
+                        fn_obj.get("name").and_then(|v| v.as_str()),
+                        fn_obj.pointer("/parameters/properties").and_then(|v| v.as_object()),
+                    )
+                } else {
+                    (
+                        t.get("name").and_then(|v| v.as_str()),
+                        t.pointer("/input_schema/properties").and_then(|v| v.as_object()),
+                    )
+                };
+                if let (Some(tool_name), Some(props_map)) = (name, props) {
+                    for (k, schema) in props_map {
+                        if let Some(ty) = extract_schema_type(schema) {
+                            param_types.insert((tool_name.to_string(), k.clone()), ty);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            buf: String::new(),
+            in_tool: false,
+            param_types,
+        }
     }
 
     pub fn push(&mut self, chunk: &str) -> Vec<ParsedEvent> {
@@ -55,7 +93,7 @@ impl ToolCallStreamParser {
                 let raw = self.buf[..pos].to_string();
                 self.buf.drain(..pos + TOOL_CLOSE.len());
                 self.in_tool = false;
-                if let Some(call) = parse_tool_call_body(&raw) {
+                if let Some(call) = parse_tool_call_body(&raw, &self.param_types) {
                     events.push(call);
                 } else {
                     // Fallback: don't silently drop malformed tool calls
@@ -99,7 +137,20 @@ fn longest_suffix_prefix_match(text: &str, needle: &str) -> usize {
     0
 }
 
-fn parse_tool_call_body(raw: &str) -> Option<ParsedEvent> {
+fn extract_schema_type(schema: &Value) -> Option<String> {
+    match schema.get("type") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find(|&s| s == "string")
+            .or_else(|| arr.iter().filter_map(|v| v.as_str()).find(|&s| s != "null"))
+            .map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_tool_call_body(raw: &str, param_types: &HashMap<(String, String), String>) -> Option<ParsedEvent> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -161,9 +212,18 @@ fn parse_tool_call_body(raw: &str) -> Option<ParsedEvent> {
                 .unwrap_or(&val_rest[..p_end]);
             let raw_val = raw_val.strip_suffix('\n').unwrap_or(raw_val);
 
-            // Preserve typed JSON values (numbers, booleans, arrays, objects, null); fallback to string
-            let parsed_val = serde_json::from_str::<Value>(raw_val.trim())
-                .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+            // Preserve declared string parameters verbatim; otherwise parse typed JSON values
+            // (numbers, booleans, arrays, objects, null) with fallback to string.
+            let is_string_param = param_types
+                .get(&(name.clone(), key.clone()))
+                .map(|t| t == "string")
+                .unwrap_or(false);
+            let parsed_val = if is_string_param {
+                Value::String(raw_val.to_string())
+            } else {
+                serde_json::from_str::<Value>(raw_val.trim())
+                    .unwrap_or_else(|_| Value::String(raw_val.to_string()))
+            };
             if !key.is_empty() {
                 args.insert(key, parsed_val);
             }
@@ -259,5 +319,40 @@ mod tests {
             })
             .collect();
         assert_eq!(joined, "Hello <to");
+    }
+
+    #[test]
+    fn preserves_string_typed_params_in_qwen_xml() {
+        let tools = serde_json::json!([{
+            "name": "Write",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" },
+                    "flag": { "type": ["string", "null"] },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }]);
+        let mut parser = ToolCallStreamParser::with_tools(Some(&tools));
+        let mut all = parser.push(
+            "<tool_call>\n<function=Write>\n\
+            <parameter=content>\ntrue\n</parameter>\n\
+            <parameter=flag>\n123\n</parameter>\n\
+            <parameter=limit>\n42\n</parameter>\n\
+            </function>\n</tool_call>",
+        );
+        all.extend(parser.flush());
+        assert_eq!(all.len(), 1);
+        match &all[0] {
+            ParsedEvent::ToolCall { name, arguments_json, .. } => {
+                assert_eq!(name, "Write");
+                let v: Value = serde_json::from_str(arguments_json).unwrap();
+                assert_eq!(v["content"], Value::String("true".to_string()));
+                assert_eq!(v["flag"], Value::String("123".to_string()));
+                assert_eq!(v["limit"], serde_json::json!(42));
+            }
+            _ => panic!("expected tool call"),
+        }
     }
 }

@@ -13,12 +13,13 @@ use tracing::{debug, info, warn};
 
 use crate::gate::{GateDecision, GateOptions, TriggerReason, TwoStageGate};
 use crate::logger::{
-    append_hard_pairs, append_trace, live_emit, InterventionEvent, LoggedToolCall, TraceRecord,
+    append_hard_pairs, append_metrics_line, append_trace, live_emit, InterventionEvent,
+    LoggedToolCall, TraceRecord,
 };
 use crate::proxy::{
     build_completion_body, build_continuation_prompt, compute_implicit_feedback, drain_sse_events,
-    estimate_delta_tokens, format_reason_brief, forward_request_headers, forward_response_headers,
-    hash_last_user_prompt, reason_to_event, AppState, ThinkEndSplitter,
+    estimate_delta_tokens, find_sse_event_end, format_reason_brief, forward_request_headers,
+    forward_response_headers, hash_last_user_prompt, reason_to_event, AppState, ThinkEndSplitter,
 };
 use crate::tool_parser::{ParsedEvent, ToolCallStreamParser};
 
@@ -26,12 +27,14 @@ fn anthropic_sse_bytes(event: &str, payload: &Value) -> Bytes {
     Bytes::from(format!("event: {event}\ndata: {payload}\n\n"))
 }
 
-/// Extract `(event_name, data_str)` pairs from an incrementally filled SSE buffer.
-fn drain_anthropic_sse_events(buffer: &mut String) -> Vec<(String, String)> {
+/// Extract `(event_name, data_str)` pairs from an incrementally filled byte buffer,
+/// decoding UTF-8 only at complete SSE event boundaries so multi-byte characters
+/// split across HTTP chunks never get corrupted.
+fn drain_anthropic_sse_events(buffer: &mut Vec<u8>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    while let Some(pos) = buffer.find("\n\n") {
-        let raw = buffer[..pos].to_string();
-        buffer.drain(..pos + 2);
+    while let Some((pos, sep_len)) = find_sse_event_end(buffer) {
+        let raw_bytes: Vec<u8> = buffer.drain(..pos + sep_len).collect();
+        let raw = String::from_utf8_lossy(&raw_bytes[..pos]);
         let mut event_name = String::new();
         let mut data_lines = Vec::new();
         for line in raw.lines() {
@@ -593,13 +596,14 @@ async fn run_gated_anthropic_stream(
 
     let mut gate = TwoStageGate::new(GateOptions::from_config(&state.config));
 
-    let mut sse_buf = String::new();
+    let mut sse_buf: Vec<u8> = Vec::new();
     let mut byte_stream = upstream_resp.bytes_stream();
     let mut interventions: Vec<InterventionEvent> = Vec::new();
     let mut pending_decision: Option<GateDecision> = None;
     let mut thinking_idx: Option<usize> = None;
     let mut next_block_idx: usize = 0;
     let mut live_header_sent = false;
+    let mut client_aborted = false;
     let thinking_budget: Option<u64> = request_body
         .pointer("/thinking/budget_tokens")
         .and_then(|v| v.as_u64())
@@ -615,18 +619,14 @@ async fn run_gated_anthropic_stream(
                 break;
             }
         };
-        let text = String::from_utf8_lossy(&bytes);
-        if text.contains('\r') {
-            sse_buf.push_str(&text.replace("\r\n", "\n"));
-        } else {
-            sse_buf.push_str(&text);
-        }
+        sse_buf.extend_from_slice(&bytes);
 
         for (event_name, data) in drain_anthropic_sse_events(&mut sse_buf) {
             let Ok(mut v) = serde_json::from_str::<Value>(&data) else {
                 let raw = format!("event: {event_name}\ndata: {data}\n\n");
                 if tx.send(Ok(Bytes::from(raw))).await.is_err() {
-                    return;
+                    client_aborted = true;
+                    break 'outer;
                 }
                 continue;
             };
@@ -667,19 +667,8 @@ async fn run_gated_anthropic_stream(
                         draft_n.as_ref().and_then(|x| x.as_u64()),
                         draft_acc.as_ref().and_then(|x| x.as_u64()),
                     ) {
-                        use std::io::Write;
-                        let ts = chrono::Local::now().to_rfc3339_opts(
-                            chrono::SecondsFormat::Secs,
-                            true,
-                        );
-                        let line =
-                            format!("{{\"ts\":\"{ts}\",\"draft_n\":{dn},\"draft_n_accepted\":{da}}}\n");
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&state.config.metrics_path)
-                        {
-                            let _ = f.write_all(line.as_bytes());
+                        if let Err(e) = append_metrics_line(&state.config.metrics_path, dn, da).await {
+                            warn!("failed to append metrics log: {e}");
                         }
                     }
                     if let Some(u) = v.get_mut("usage").and_then(|u| u.as_object_mut()) {
@@ -707,7 +696,8 @@ async fn run_gated_anthropic_stream(
             // Forward chunk immediately to Claude Code
             if tx.send(Ok(anthropic_sse_bytes(&ev_type, &v))).await.is_err() {
                 debug!("Claude Code client disconnected mid-stream");
-                return;
+                client_aborted = true;
+                break 'outer;
             }
 
             if ev_type == "content_block_delta"
@@ -723,11 +713,13 @@ async fn run_gated_anthropic_stream(
                         live_emit(&state.live_tx, &format!("\n\n=== [{ts}] {model} (anthropic) ===\n"));
                     }
                     live_emit(&state.live_tx, piece);
-                    let decision = gate.push_reasoning_with_verifier(
+                    let decision = TwoStageGate::push_reasoning_async(
+                        &mut gate,
                         piece,
-                        state.embedder.as_ref(),
-                        state.verifier.as_deref(),
-                    );
+                        &state.embedder,
+                        &state.verifier,
+                    )
+                    .await;
                     if !matches!(decision, GateDecision::Continue) {
                         pending_decision = Some(decision);
                         break 'outer;
@@ -745,7 +737,7 @@ async fn run_gated_anthropic_stream(
 
     drop(byte_stream);
 
-    if pending_decision.is_none() {
+    if pending_decision.is_none() || client_aborted {
         let should_log_hard = state.config.log_uncertain;
         let should_log_trace = state.config.log_all && !gate.accumulated_reasoning.is_empty();
         if should_log_hard || should_log_trace {
@@ -754,7 +746,7 @@ async fn run_gated_anthropic_stream(
             let feedback = compute_implicit_feedback(
                 &state.last_req,
                 prompt_hash,
-                tx.is_closed(),
+                client_aborted || tx.is_closed(),
                 had_intervention,
             );
             if should_log_hard {
@@ -824,7 +816,7 @@ async fn run_gated_anthropic_stream(
     let mut escaped_tool_calls: Vec<LoggedToolCall> = Vec::new();
     let mut hard_escape_reason: Option<String> = None;
 
-    while let Some(decision) = pending_decision.take() {
+    'intervene: while let Some(decision) = pending_decision.take() {
         match decision {
             GateDecision::Continue => break,
             GateDecision::SoftPivot {
@@ -852,7 +844,8 @@ async fn run_gated_anthropic_stream(
                 );
                 live_emit(&state.live_tx, &notice);
                 if !emit_anthropic_thinking_delta(&tx, &mut thinking_idx, &mut next_block_idx, &notice).await {
-                    return;
+                    client_aborted = true;
+                    break 'intervene;
                 }
 
                 let continuation_prompt = build_continuation_prompt(
@@ -887,18 +880,18 @@ async fn run_gated_anthropic_stream(
                         let status = r.status();
                         warn!("anthropic soft pivot /v1/completions returned {status}");
                         emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
-                        return;
+                        break 'intervene;
                     }
                     Err(e) => {
                         warn!("anthropic soft pivot /v1/completions failed: {e}");
                         emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
-                        return;
+                        break 'intervene;
                     }
                 };
 
                 let mut splitter = ThinkEndSplitter::new();
-                let mut parser = ToolCallStreamParser::new();
-                let mut comp_sse_buf = String::new();
+                let mut parser = ToolCallStreamParser::with_tools(tools.as_ref());
+                let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut escalated = false;
 
@@ -910,12 +903,7 @@ async fn run_gated_anthropic_stream(
                             break;
                         }
                     };
-                    let text = String::from_utf8_lossy(&bytes);
-                    if text.contains('\r') {
-                        comp_sse_buf.push_str(&text.replace("\r\n", "\n"));
-                    } else {
-                        comp_sse_buf.push_str(&text);
-                    }
+                    comp_sse_buf.extend_from_slice(&bytes);
                     for data in drain_sse_events(&mut comp_sse_buf) {
                         if data.trim() == "[DONE]" {
                             break 'pivot_loop;
@@ -934,13 +922,16 @@ async fn run_gated_anthropic_stream(
                             generated_tokens += dt;
                             live_emit(&state.live_tx, &r_part);
                             if !emit_anthropic_thinking_delta(&tx, &mut thinking_idx, &mut next_block_idx, &r_part).await {
-                                return;
+                                client_aborted = true;
+                                break 'intervene;
                             }
-                            let next_d = gate.push_reasoning_with_verifier(
+                            let next_d = TwoStageGate::push_reasoning_async(
+                                &mut gate,
                                 &r_part,
-                                state.embedder.as_ref(),
-                                state.verifier.as_deref(),
-                            );
+                                &state.embedder,
+                                &state.verifier,
+                            )
+                            .await;
                             if !matches!(next_d, GateDecision::Continue) {
                                 pending_decision = Some(next_d);
                                 escalated = true;
@@ -967,7 +958,8 @@ async fn run_gated_anthropic_stream(
                         if !c_part.is_empty() {
                             generated_tokens += estimate_delta_tokens(&c_part);
                             if !close_anthropic_thinking_block(&tx, &mut thinking_idx).await {
-                                return;
+                                client_aborted = true;
+                                break 'intervene;
                             }
                             let events = parser.push(&c_part);
                             if !emit_anthropic_parsed_events(
@@ -980,7 +972,8 @@ async fn run_gated_anthropic_stream(
                             )
                             .await
                             {
-                                return;
+                                client_aborted = true;
+                                break 'intervene;
                             }
                         }
                     }
@@ -992,6 +985,7 @@ async fn run_gated_anthropic_stream(
                 }
                 let (tail_r, _) = splitter.flush();
                 if !tail_r.is_empty() {
+                    generated_tokens += estimate_delta_tokens(&tail_r);
                     let _ = emit_anthropic_thinking_delta(&tx, &mut thinking_idx, &mut next_block_idx, &tail_r).await;
                 }
                 let remaining = parser.flush();
@@ -1029,10 +1023,12 @@ async fn run_gated_anthropic_stream(
                 let notice = format!("\n[sophia-gate: hard escape ({brief}), finalizing]\n");
                 live_emit(&state.live_tx, &notice);
                 if !emit_anthropic_thinking_delta(&tx, &mut thinking_idx, &mut next_block_idx, &notice).await {
-                    return;
+                    client_aborted = true;
+                    break 'intervene;
                 }
                 if !close_anthropic_thinking_block(&tx, &mut thinking_idx).await {
-                    return;
+                    client_aborted = true;
+                    break 'intervene;
                 }
 
                 let continuation_prompt = build_continuation_prompt(
@@ -1063,17 +1059,17 @@ async fn run_gated_anthropic_stream(
                         let status = r.status();
                         warn!("anthropic continuation /v1/completions returned {status}");
                         emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
-                        return;
+                        break 'intervene;
                     }
                     Err(e) => {
                         warn!("anthropic continuation /v1/completions failed: {e}");
                         emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
-                        return;
+                        break 'intervene;
                     }
                 };
 
-                let mut parser = ToolCallStreamParser::new();
-                let mut comp_sse_buf = String::new();
+                let mut parser = ToolCallStreamParser::with_tools(tools.as_ref());
+                let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
                 while let Some(item) = comp_stream.next().await {
                     let bytes = match item {
@@ -1083,12 +1079,7 @@ async fn run_gated_anthropic_stream(
                             break;
                         }
                     };
-                    let text = String::from_utf8_lossy(&bytes);
-                    if text.contains('\r') {
-                        comp_sse_buf.push_str(&text.replace("\r\n", "\n"));
-                    } else {
-                        comp_sse_buf.push_str(&text);
-                    }
+                    comp_sse_buf.extend_from_slice(&bytes);
                     for data in drain_sse_events(&mut comp_sse_buf) {
                         if data.trim() == "[DONE]" {
                             break;
@@ -1112,7 +1103,8 @@ async fn run_gated_anthropic_stream(
                         )
                         .await
                         {
-                            return;
+                            client_aborted = true;
+                            break 'intervene;
                         }
                     }
                 }
@@ -1140,7 +1132,7 @@ async fn run_gated_anthropic_stream(
         let feedback = compute_implicit_feedback(
             &state.last_req,
             prompt_hash,
-            tx.is_closed(),
+            client_aborted || tx.is_closed(),
             had_intervention,
         );
         if should_log_hard {

@@ -203,13 +203,46 @@ pub async fn append_hard_pairs(path: &Path, records: &[HardPairRecord]) -> Resul
     Ok(())
 }
 
-/// Spawn a non-blocking background writer for real-time thinking inspection (`c.sh`).
-pub fn spawn_live_writer(path: std::path::PathBuf) -> tokio::sync::mpsc::UnboundedSender<String> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+const LIVE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const LIVE_LOG_CHANNEL_CAP: usize = 2048;
+const LIVE_LOG_COALESCE_BYTES: usize = 64 * 1024;
+
+/// Append a single DFLASH speculative-decode metrics line asynchronously,
+/// ensuring the parent directory exists.
+pub async fn append_metrics_line(path: &Path, draft_n: u64, draft_n_accepted: u64) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("failed to create metrics dir {}", parent.display()))?;
+    }
+    let ts = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let line = format!("{{\"ts\":\"{ts}\",\"draft_n\":{draft_n},\"draft_n_accepted\":{draft_n_accepted}}}\n");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
+        .with_context(|| format!("failed to open metrics log {}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .await
+        .with_context(|| format!("failed to write metrics log {}", path.display()))?;
+    Ok(())
+}
+
+/// Spawn a non-blocking, bounded, coalescing, size-capped background writer
+/// for real-time thinking inspection (`c.sh`).
+/// Rotates `<path>` -> `<path>.1` once size reaches 10 MiB.
+pub fn spawn_live_writer(path: std::path::PathBuf) -> tokio::sync::mpsc::Sender<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(LIVE_LOG_CHANNEL_CAP);
     tokio::spawn(async move {
         if let Some(parent) = path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
+        let mut rotated = path.clone();
+        let mut os_name = path.as_os_str().to_os_string();
+        os_name.push(".1");
+        rotated.set_file_name(std::path::Path::new(&os_name).file_name().unwrap_or_default());
+
         let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -218,8 +251,38 @@ pub fn spawn_live_writer(path: std::path::PathBuf) -> tokio::sync::mpsc::Unbound
         else {
             return;
         };
+        let mut written_bytes = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        let mut batch = String::with_capacity(LIVE_LOG_COALESCE_BYTES);
+
         while let Some(chunk) = rx.recv().await {
-            if file.write_all(chunk.as_bytes()).await.is_ok() {
+            batch.clear();
+            batch.push_str(&chunk);
+            while batch.len() < LIVE_LOG_COALESCE_BYTES {
+                match rx.try_recv() {
+                    Ok(more) => batch.push_str(&more),
+                    Err(_) => break,
+                }
+            }
+            if written_bytes >= LIVE_LOG_MAX_BYTES {
+                let _ = file.flush().await;
+                drop(file);
+                let _ = tokio::fs::rename(&path, &rotated).await;
+                match OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&path)
+                    .await
+                {
+                    Ok(f) => {
+                        file = f;
+                        written_bytes = 0;
+                    }
+                    Err(_) => return,
+                }
+            }
+            if file.write_all(batch.as_bytes()).await.is_ok() {
+                written_bytes += batch.len() as u64;
                 let _ = file.flush().await;
             }
         }
@@ -227,10 +290,10 @@ pub fn spawn_live_writer(path: std::path::PathBuf) -> tokio::sync::mpsc::Unbound
     tx
 }
 
-pub fn live_emit(tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>, text: &str) {
+pub fn live_emit(tx: &Option<tokio::sync::mpsc::Sender<String>>, text: &str) {
     if !text.is_empty() {
         if let Some(sender) = tx {
-            let _ = sender.send(text.to_string());
+            let _ = sender.try_send(text.to_string());
         }
     }
 }

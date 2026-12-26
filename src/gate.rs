@@ -197,6 +197,7 @@ pub struct TwoStageGate {
     current_block: String,
     current_block_start_char: usize,
     current_block_marker: Option<String>,
+    marker_scan_from: usize,
 
     pub blocks: Vec<String>,
     pub block_details: Vec<BlockMeta>,
@@ -215,6 +216,12 @@ pub struct TwoStageGate {
     pending_hard_pairs: Vec<HardPairRecord>,
 }
 
+impl Default for TwoStageGate {
+    fn default() -> Self {
+        Self::new(GateOptions::default())
+    }
+}
+
 impl TwoStageGate {
     pub fn new(opts: GateOptions) -> Self {
         Self {
@@ -229,6 +236,7 @@ impl TwoStageGate {
             current_block: String::new(),
             current_block_start_char: 0,
             current_block_marker: None,
+            marker_scan_from: 0,
             blocks: Vec::new(),
             block_details: Vec::new(),
             recent_embeddings: VecDeque::new(),
@@ -252,36 +260,47 @@ impl TwoStageGate {
         self.current_block.clear();
         self.current_block_start_char = self.accumulated_chars;
         self.current_block_marker = None;
+        self.marker_scan_from = 0;
     }
 
-    /// Feed a new chunk of reasoning text using legacy cosine streak detection.
-    #[allow(dead_code)]
-    pub fn push_reasoning(&mut self, delta: &str, embedder: &dyn Embedder) -> GateDecision {
-        self.push_reasoning_with_verifier(delta, embedder, None)
-    }
-
-    /// Feed a new chunk of reasoning text. Splits thought blocks at English/Korean discourse
-    /// markers or length fallback boundaries, then checks:
-    /// 1) Answer convergence early-stop (immediate Hard Escape)
-    /// 2) When `verifier` is `Some`: Stage-1 (w=25, sim>=0.82, rev>=2, action-regex exemption)
-    ///    -> Stage-2 ONNX DeBERTa `OptB-3Hit + SafetyNet`
-    /// 3) When `verifier` is `None`: legacy w=10 cosine streak Soft Pivot -> Hard Escape
-    pub fn push_reasoning_with_verifier(
-        &mut self,
-        delta: &str,
-        embedder: &dyn Embedder,
-        verifier: Option<&dyn LoopVerifier>,
-    ) -> GateDecision {
+    /// Append a reasoning delta and report whether a thought-block boundary is ready
+    /// for embedding/verification (without running any model inference).
+    pub fn push_delta_needs_eval(&mut self, delta: &str) -> bool {
         if self.triggered || delta.is_empty() {
-            return GateDecision::Continue;
+            return false;
         }
-
         self.accumulated_reasoning.push_str(delta);
         self.accumulated_chars += delta.chars().count();
         self.current_block.push_str(delta);
 
+        if let Some((pos, _)) = find_next_marker_boundary(&self.current_block, self.marker_scan_from) {
+            if self.current_block[..pos].trim().chars().count() >= self.opts.min_block_chars {
+                return true;
+            }
+        } else {
+            let mut next_from = self.current_block.len().saturating_sub(80);
+            while next_from > 0 && !self.current_block.is_char_boundary(next_from) {
+                next_from -= 1;
+            }
+            if next_from > self.marker_scan_from {
+                self.marker_scan_from = next_from;
+            }
+        }
+        self.current_block.chars().count() >= self.opts.max_block_chars
+    }
+
+    /// Run split + Stage-1/Stage-2 scoring on all pending complete blocks in `current_block`.
+    pub fn drain_pending_blocks(
+        &mut self,
+        embedder: &dyn Embedder,
+        verifier: Option<&dyn LoopVerifier>,
+    ) -> GateDecision {
+        if self.triggered {
+            return GateDecision::Continue;
+        }
+
         loop {
-            let split = find_next_marker_boundary(&self.current_block)
+            let split = find_next_marker_boundary(&self.current_block, self.marker_scan_from)
                 .map(|(pos, marker)| (pos, Some(marker.to_string())))
                 .or_else(|| {
                     let cur_chars = self.current_block.chars().count();
@@ -319,6 +338,7 @@ impl TwoStageGate {
             self.current_block = remainder;
             self.current_block_start_char = trigger_char_offset;
             self.current_block_marker = next_marker.clone();
+            self.marker_scan_from = 0;
 
             let trimmed = candidate_trimmed.to_string();
             if trimmed.is_empty() {
@@ -340,6 +360,61 @@ impl TwoStageGate {
         }
 
         GateDecision::Continue
+    }
+
+    /// Async wrapper that checks block boundaries inline and offloads CPU-bound
+    /// ONNX embedding/verifier inference to `tokio::task::spawn_blocking`.
+    pub async fn push_reasoning_async(
+        gate: &mut TwoStageGate,
+        delta: &str,
+        embedder: &std::sync::Arc<dyn Embedder>,
+        verifier: &Option<std::sync::Arc<dyn LoopVerifier>>,
+    ) -> GateDecision {
+        if !gate.push_delta_needs_eval(delta) {
+            return GateDecision::Continue;
+        }
+        let mut owned = std::mem::take(gate);
+        let emb = embedder.clone();
+        let ver = verifier.clone();
+        match tokio::task::spawn_blocking(move || {
+            let decision = owned.drain_pending_blocks(emb.as_ref(), ver.as_deref());
+            (owned, decision)
+        })
+        .await
+        {
+            Ok((updated, decision)) => {
+                *gate = updated;
+                decision
+            }
+            Err(e) => {
+                tracing::warn!("spawn_blocking gate evaluation failed: {e}");
+                GateDecision::Continue
+            }
+        }
+    }
+
+    /// Feed a new chunk of reasoning text using legacy cosine streak detection.
+    #[allow(dead_code)]
+    pub fn push_reasoning(&mut self, delta: &str, embedder: &dyn Embedder) -> GateDecision {
+        self.push_reasoning_with_verifier(delta, embedder, None)
+    }
+
+    /// Feed a new chunk of reasoning text. Splits thought blocks at English/Korean discourse
+    /// markers or length fallback boundaries, then checks:
+    /// 1) Answer convergence early-stop (immediate Hard Escape)
+    /// 2) When `verifier` is `Some`: Stage-1 (w=25, sim>=0.82, rev>=2, action-regex exemption)
+    ///    -> Stage-2 ONNX DeBERTa `OptB-3Hit + SafetyNet`
+    /// 3) When `verifier` is `None`: legacy w=10 cosine streak Soft Pivot -> Hard Escape
+    pub fn push_reasoning_with_verifier(
+        &mut self,
+        delta: &str,
+        embedder: &dyn Embedder,
+        verifier: Option<&dyn LoopVerifier>,
+    ) -> GateDecision {
+        if !self.push_delta_needs_eval(delta) {
+            return GateDecision::Continue;
+        }
+        self.drain_pending_blocks(embedder, verifier)
     }
 
     /// Return all finalized block texts plus any trailing unclosed block for logging.
@@ -757,11 +832,16 @@ pub fn token_jaccard(a: &str, b: &str) -> f32 {
 
 /// Find the byte offset and matched marker of the first English/Korean discourse marker in `text`
 /// that begins after a sentence/line boundary and is preceded by non-whitespace content.
-fn find_next_marker_boundary(text: &str) -> Option<(usize, &'static str)> {
+/// Starts scanning from a UTF-8-safe offset near `scan_from` to avoid repeated O(L²) allocations.
+fn find_next_marker_boundary(text: &str, scan_from: usize) -> Option<(usize, &'static str)> {
+    let mut base = scan_from.saturating_sub(2);
+    while base > 0 && !text.is_char_boundary(base) {
+        base -= 1;
+    }
     // ASCII lowercasing preserves byte indices for all UTF-8 characters.
-    let lower = text.to_ascii_lowercase();
+    let lower = text[base..].to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    let mut i = 1;
+    let mut i = if base == 0 { 1 } else { 2 };
 
     while i < bytes.len() {
         let prev = bytes[i - 1];
@@ -775,11 +855,12 @@ fn find_next_marker_boundary(text: &str) -> Option<(usize, &'static str)> {
             while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
                 pos += 1;
             }
-            if !text.is_char_boundary(pos) {
+            let abs_pos = base + pos;
+            if !text.is_char_boundary(abs_pos) {
                 i += 1;
                 continue;
             }
-            if text[..pos].trim().is_empty() {
+            if text[..abs_pos].trim().is_empty() {
                 i = pos + 1;
                 continue;
             }
@@ -790,7 +871,7 @@ fn find_next_marker_boundary(text: &str) -> Option<(usize, &'static str)> {
                     // (e.g. "waiting" or "잠깐동안").
                     if let Some(next_ch) = rest.chars().next() {
                         if !next_ch.is_alphanumeric() {
-                            return Some((pos, *marker));
+                            return Some((abs_pos, *marker));
                         }
                     }
                 }
@@ -1359,5 +1440,34 @@ mod tests {
         }
         // Drained after take
         assert!(gate.take_hard_pairs_for_log("sid-42", "local/test", None).is_empty());
+    }
+
+    #[test]
+    fn incremental_marker_scan_matches_single_shot_streaming() {
+        let text = "이 부분은 마커가 없는 매우 긴 사고 과정을 시뮬레이션하기 위해 작성된 한국어 및 영어 혼합 문장입니다. \
+            We keep carefully exploring the problem space with intermediate numeric derivations 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 \
+            and verifying each assumption step by step without triggering any discourse boundary yet. \
+            Wait, let us check that assumption again carefully now.\n\
+            잠깐, 여기는 한국어 경계 테스트 문장입니다. 마지막 문장입니다.\n";
+        let opts = GateOptions {
+            min_block_chars: 30,
+            max_block_chars: 600,
+            streak_trigger: 99,
+            answer_convergence_trigger: 0,
+            ..GateOptions::default()
+        };
+        let embedder = HeuristicEmbedder::new();
+        let mut g_once = TwoStageGate::new(opts.clone());
+        g_once.push_reasoning_with_verifier(text, &embedder, None);
+
+        let mut g_char = TwoStageGate::new(opts);
+        for ch in text.chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            g_char.push_reasoning_with_verifier(s, &embedder, None);
+        }
+
+        assert_eq!(g_char.finalize_blocks_for_log(), g_once.finalize_blocks_for_log());
+        assert!(g_char.blocks.len() >= 2);
     }
 }
