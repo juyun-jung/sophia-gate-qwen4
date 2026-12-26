@@ -1,0 +1,9 @@
+# Optional dependencies for custom loop-verifier retraining (scripts/retrain_v25.py)
+# Not required to build or run the sophia-gate Rust proxy.
+torch>=2.1
+transformers>=4.40
+onnx>=1.15
+onnxruntime>=1.17
+numpy>=1.24
+sentencepiece>=0.1.99
+protobuf>=4.25

@@ -113,6 +113,7 @@ pub struct GateOptions {
     pub safetynet_revisit: usize,
     pub safetynet_min_prob: f32,
     pub safetynet_streak: usize,
+    pub collect_hard_pairs: bool,
 }
 
 impl GateOptions {
@@ -134,6 +135,7 @@ impl GateOptions {
             safetynet_revisit: cfg.safetynet_revisit,
             safetynet_min_prob: cfg.safetynet_min_prob,
             safetynet_streak: cfg.safetynet_streak,
+            collect_hard_pairs: cfg.log_uncertain,
         }
     }
 }
@@ -157,6 +159,7 @@ impl Default for GateOptions {
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
+            collect_hard_pairs: false,
         }
     }
 }
@@ -633,47 +636,49 @@ impl TwoStageGate {
                             });
                         }
 
-                        // Selective lightweight hard-pair collection for incremental retraining
-                        let collect_reason = if action_taken != "continue" {
-                            Some("intervention")
-                        } else if (0.15..=0.85).contains(&p_loop) {
-                            Some("uncertain_band")
-                        } else if rev82_w25 >= 6 && p_loop < 0.15 {
-                            Some("high_rev_low_p")
-                        } else if ((index.wrapping_mul(2654435761))
-                            ^ (rev82_w25.wrapping_mul(31))
-                            ^ block.len())
-                            % 20
-                            == 0
-                        {
-                            Some("random_bg")
-                        } else {
-                            None
-                        };
-                        if let Some(reason_tag) = collect_reason {
-                            self.pending_hard_pairs.push(HardPairRecord {
-                                timestamp: String::new(),
-                                session_id: String::new(),
-                                model: String::new(),
-                                block_idx: index,
-                                matched_idx: m_idx,
-                                sim_w25: sim,
-                                sim_prev,
-                                st85_w10: self.same_state_streak,
-                                rev82_w25,
-                                nnr_w25: nnr,
-                                token_jaccard: jac,
-                                dist,
-                                len_b: block.chars().count(),
-                                matched_text: matched_text.chars().take(360).collect(),
-                                prev2_text: prev2_text.chars().take(200).collect(),
-                                prev1_text: prev1_text.chars().take(220).collect(),
-                                current_text: block.chars().take(420).collect(),
-                                p_loop,
-                                action_taken: action_taken.to_string(),
-                                collect_reason: reason_tag.to_string(),
-                                implicit_feedback: None,
-                            });
+                        // Selective lightweight hard-pair collection for incremental retraining (opt-in)
+                        if self.opts.collect_hard_pairs {
+                            let collect_reason = if action_taken != "continue" {
+                                Some("intervention")
+                            } else if (0.15..=0.85).contains(&p_loop) {
+                                Some("uncertain_band")
+                            } else if rev82_w25 >= 6 && p_loop < 0.15 {
+                                Some("high_rev_low_p")
+                            } else if ((index.wrapping_mul(2654435761))
+                                ^ (rev82_w25.wrapping_mul(31))
+                                ^ block.len())
+                                % 20
+                                == 0
+                            {
+                                Some("random_bg")
+                            } else {
+                                None
+                            };
+                            if let Some(reason_tag) = collect_reason {
+                                self.pending_hard_pairs.push(HardPairRecord {
+                                    timestamp: String::new(),
+                                    session_id: String::new(),
+                                    model: String::new(),
+                                    block_idx: index,
+                                    matched_idx: m_idx,
+                                    sim_w25: sim,
+                                    sim_prev,
+                                    st85_w10: self.same_state_streak,
+                                    rev82_w25,
+                                    nnr_w25: nnr,
+                                    token_jaccard: jac,
+                                    dist,
+                                    len_b: block.chars().count(),
+                                    matched_text: matched_text.chars().take(360).collect(),
+                                    prev2_text: prev2_text.chars().take(200).collect(),
+                                    prev1_text: prev1_text.chars().take(220).collect(),
+                                    current_text: block.chars().take(420).collect(),
+                                    p_loop,
+                                    action_taken: action_taken.to_string(),
+                                    collect_reason: reason_tag.to_string(),
+                                    implicit_feedback: None,
+                                });
+                            }
                         }
                     }
                     Err(e) => {
@@ -1417,6 +1422,7 @@ mod tests {
             max_pivots: 1,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
+            collect_hard_pairs: true,
             ..GateOptions::default()
         });
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
@@ -1440,6 +1446,27 @@ mod tests {
         }
         // Drained after take
         assert!(gate.take_hard_pairs_for_log("sid-42", "local/test", None).is_empty());
+
+        // Disabled by default: collects zero hard pairs
+        let verifier_off = SeqVerifier::new(vec![0.42, 0.05, 0.65]);
+        let mut gate_off = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 1,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            ..GateOptions::default()
+        });
+        gate_off.push_reasoning_with_verifier(base, &embedder, Some(&verifier_off));
+        gate_off.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier_off));
+        gate_off.push_reasoning_with_verifier(&format!("Actually, {base}"), &embedder, Some(&verifier_off));
+        gate_off.push_reasoning_with_verifier(&format!("Hmm, {base}"), &embedder, Some(&verifier_off));
+        gate_off.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier_off));
+        gate_off.push_reasoning_with_verifier("Wait, end.", &embedder, Some(&verifier_off));
+        assert!(gate_off.take_hard_pairs_for_log("sid-off", "local/test", None).is_empty());
     }
 
     #[test]

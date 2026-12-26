@@ -1,6 +1,6 @@
 # sophia-gate-qwen4
 
-A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>`) loops** in local Qwen4 models (and other OpenAI/Anthropic-compatible reasoning servers) using a 2-stage CPU-only ONNX pipeline:
+A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>`) loops** in local Qwen4 models (and other OpenAI/Anthropic-compatible reasoning servers) using a 2-stage CPU-only ONNX pipeline. **Data collection and retraining are disabled by default** — standard usage runs purely with Rust + ONNX Runtime (no Python required).
 
 1. **Stage 1 — Fast semantic revisit check (`all-MiniLM-L6-v2` INT8 via `fastembed`)**
    Splits streamed reasoning into thought blocks and monitors cosine similarity over a sliding window (`w=25`).
@@ -10,6 +10,8 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
    - **Soft Pivot**: Injects a short redirection prompt inside `<think>` with a mild `presence_penalty` so the model can finish naturally.
    - **Hard Escape**: Closes `</think>` and continues directly to the final answer or tool call if looping persists or safety-net limits trip.
    - Both interventions strictly respect the caller's original `max_tokens` and `thinking_token_budget`.
+4. **Optional local data collection & custom retraining (OFF by default)**
+   If you want to adapt the verifier to your own workloads, you can opt in to local hard-pair logging (`--log-uncertain true`) and retrain a custom INT8 ONNX model with `scripts/retrain_v25.py` (see [Optional: Data Collection & Custom Retraining](#optional-data-collection--custom-retraining)).
 
 ---
 
@@ -106,12 +108,85 @@ Then point your client to `http://127.0.0.1:8000`.
 
 ### Optional Flags / Env Vars
 - `SOPHIA_LOG_PATH` (default `~/.cache/sophia-gate/sophia_traces.jsonl`): JSONL trace log of interventions.
-- `SOPHIA_LOG_UNCERTAIN=true` + `SOPHIA_HARD_PAIRS_PATH`: Lightweight collector for borderline/high-revisit pairs used by `scripts/retrain_v25.py`.
+- `SOPHIA_LOG_UNCERTAIN` (default **`false`**): Opt-in collector for borderline/intervention/high-revisit pairs written to `SOPHIA_HARD_PAIRS_PATH`. See the optional retraining section below.
 - `--no-verifier`: Disable Stage-2 DeBERTa verifier and fall back to legacy Stage-1 cosine streak gating.
 - `--verifier-hit-threshold`, `--verifier-soft-threshold`, `--verifier-soft-hits`, `--verifier-hard-hits`: Tune sensitivity.
 
 ### Viewing Interventions in Claude Code CLI
 `sophia-gate` injects notices like `[sophia-gate: soft pivot #1 (...), redirecting]` and `[sophia-gate: hard escape (...), finalizing]` directly into `thinking_delta` (visible with `Ctrl+O`). You can also tail the live log or read `sophia_traces.jsonl` from a `statusLine` script.
+
+---
+
+## Optional: Data Collection & Custom Retraining
+
+**Both data collection and retraining are disabled by default.** Standard usage runs using **Rust + ONNX Runtime only** — no Python/PyTorch packages are required and hard-pair collection is **OFF (`--log-uncertain false`)**.
+
+If you want to collect your own edge cases and train a custom verifier:
+
+### 1. Enable Opt-In Hard-Pair Collection
+Pass `--log-uncertain true` (or set `SOPHIA_LOG_UNCERTAIN=true`):
+
+```bash
+./target/release/sophia-gate \
+  --listen 127.0.0.1:8000 \
+  --upstream http://127.0.0.1:8001 \
+  --verifier true \
+  --verifier-model-dir ./models/deberta-v3-loop-v25 \
+  --log-uncertain true \
+  --hard-pairs-path ~/.cache/sophia-gate/sophia_hard_pairs.jsonl
+```
+
+This records local-only JSONL snapshots (`uncertain_band`, `intervention`, `high_rev_low_p`, and a 5% background sample) along with implicit feedback (`ok`, `client_aborted`, `rapid_retry_after_intervention`, `completed_after_intervention`). Note that these logs contain `<think>` text snippets — keep them private and do not commit them.
+
+### 2. Install Optional Retraining Dependencies
+```bash
+pip install -r scripts/requirements-retrain.txt
+```
+
+### 3. Train a Custom INT8 ONNX Verifier
+Because the private base dataset (`splits_v25_base.json`) and PyTorch FP32 checkpoint behind the bundled `v2.6` weights are not published, external users train from scratch in `--standalone` mode using the public Hugging Face base (`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`, with a cleanly re-initialized binary head).
+
+**Recommended data sizes:**
+- **First standalone fine-tune (from scratch)**: minimum **`300`** labeled pairs with at least **`60`** per class (`PROGRESS` / `LOOP`) enforced by the script; **`500–1,000` pairs recommended** for stable generalization *(for reference, our `v1` reached `Test AUC ~0.81` at `658` pairs and `v2.5` reached `~0.85` at `2,015` pairs)*.
+- **Subsequent incremental retrains**: every **`100–200`** new labeled pairs (default `--threshold 100`). After the first `--standalone` run passes (`ONNX Test AUC >= 0.70`, `CPU4T med <= 65 ms`), it freezes its `val`/`test` split at `~/.cache/sophia-gate/training/standalone_splits.json` and saves the PyTorch checkpoint — running the same `--standalone` command later automatically switches to leak-free incremental fine-tuning with a regression guard.
+
+```bash
+# Check how many new candidate pairs have been collected
+python3 scripts/retrain_v25.py --status
+
+# 1st run (requires >=300 labeled pairs, >=60 per class) & subsequent incremental runs (every 100-200 new pairs)
+python3 scripts/retrain_v25.py --standalone --deploy-dir ./models/deberta-v3-loop-v25
+```
+
+Supported labeling modes (`--label-mode`):
+- `interactive`: auto-labels high-confidence pairs and prompts you for borderline ones.
+- `auto`: weak-supervision auto-labeling using implicit feedback and margin rules.
+- `import`: merges pre-labeled pairs from `~/.cache/sophia-gate/sophia_hard_pairs_labeled.jsonl`.
+
+The script performs a stratified train/val/test split, freezes the embeddings and bottom 4 layers, exports FP32 → dynamic INT8 ONNX, runs latency and AUC checks, backs up the previous model to `<deploy-dir>.prev`, and deploys the new `model.onnx`.
+
+### 4. Delegating Labeling & Retraining to an AI Agent
+Most users do not want to label pairs manually. Once you have collected enough pairs in `~/.cache/sophia-gate/sophia_hard_pairs.jsonl`, you can ask an AI coding agent (Claude Code, Codex, Cursor, etc.) to blind-label them and run the retraining script for you. Example prompt:
+
+```text
+Please blind-label the untrained pairs in ~/.cache/sophia-gate/sophia_hard_pairs.jsonl
+and retrain sophia-gate-qwen4's loop verifier:
+
+1. Read each record with len_b >= 60 (ignore p_loop, action_taken, and collect_reason
+   so labeling stays blind).
+2. Assign label 0 (PROGRESS: genuine new step, self-correction, or distinct case) or
+   1 (LOOP: unproductive repetition, paraphrase loop, or indecision loop).
+3. Save the labeled records to ~/.cache/sophia-gate/sophia_hard_pairs_labeled.jsonl
+   preserving all original fields plus "label".
+4. Check sample count before training:
+   - First standalone run (no ~/.cache/sophia-gate/training/standalone_splits.json yet):
+     require >= 300 labeled pairs and >= 60 per class (500-1,000 recommended).
+   - Subsequent incremental runs: run every 100-200 new labeled pairs.
+5. Install scripts/requirements-retrain.txt if missing, then run:
+   python3 scripts/retrain_v25.py --standalone --label-mode import --deploy-dir ./models/deberta-v3-loop-v25
+6. Report label distribution, validation/test AUC, CPU latency, and whether the
+   new model passed the deployment check.
+```
 
 ---
 

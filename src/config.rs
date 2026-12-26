@@ -187,12 +187,12 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_LOG_ALL", default_value_t = false)]
     pub log_all: bool,
 
-    /// Enable lightweight selective sidecar logging (`sophia_hard_pairs.jsonl`)
-    /// for uncertain/intervention/high-revisit verifier pairs
+    /// Opt-in lightweight selective sidecar logging (`sophia_hard_pairs.jsonl`)
+    /// for uncertain/intervention/high-revisit verifier pairs (default: false)
     #[arg(
         long,
         env = "SOPHIA_LOG_UNCERTAIN",
-        default_value_t = true,
+        default_value_t = false,
         action = ArgAction::Set
     )]
     pub log_uncertain: bool,

@@ -24,10 +24,12 @@ BASE_DIR = os.environ.get("SOPHIA_CACHE_DIR", os.path.expanduser("~/.cache/sophi
 DEFAULT_HARD_PAIRS = os.path.join(BASE_DIR, "sophia_hard_pairs.jsonl")
 DEFAULT_STATE_FILE = os.path.join(BASE_DIR, "retrain_state.json")
 DEFAULT_BASE_SPLITS = os.path.join(BASE_DIR, "training", "splits_v25_base.json")
+DEFAULT_STANDALONE_SPLITS = os.path.join(BASE_DIR, "training", "standalone_splits.json")
 DEFAULT_LATEST_PT = os.path.join(BASE_DIR, "training", "latest_pt")
 DEFAULT_LIVE_LABELED = os.path.join(BASE_DIR, "sophia_live_labeled.jsonl")
 DEFAULT_IMPORT_LABELED = os.path.join(BASE_DIR, "sophia_hard_pairs_labeled.jsonl")
 DEFAULT_DEPLOY_DIR = os.path.join(BASE_DIR, "models", "deberta-v3-loop-v25")
+DEFAULT_BASE_MODEL = "MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary"
 
 GOOD_REASONS = {"uncertain_band", "intervention", "high_rev_low_p"}
 MAX_LEN = 512
@@ -260,7 +262,76 @@ def roc_auc_exact(y_true, y_score):
     return float(((d > 0).sum() + 0.5 * (d == 0).sum()) / (len(pos) * len(neg)))
 
 
-def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, deploy_dir, state, state_path, dry_run=False):
+def build_standalone_splits(live_items: list, seed: int = 42):
+    """Build a deterministic ~80/10/10 stratified split from labeled pairs, grouping by session_id."""
+    import random
+    from collections import defaultdict
+
+    rng = random.Random(seed)
+    by_sess = defaultdict(list)
+    for x in live_items:
+        sid = str(x.get("session_id") or "")
+        key = sid if sid else f"_row_{len(by_sess)}"
+        by_sess[key].append(x)
+
+    groups = list(by_sess.values())
+    if len(groups) < 10:
+        # Too few distinct sessions to split cleanly by session; fall back to stratified item split
+        pos = [x for x in live_items if int(x["label"]) == 1]
+        neg = [x for x in live_items if int(x["label"]) == 0]
+        rng.shuffle(pos)
+        rng.shuffle(neg)
+
+        def part(arr):
+            n = len(arr)
+            nv = max(1, int(round(n * 0.1)))
+            nt = max(1, int(round(n * 0.1)))
+            if nv + nt >= n:
+                nv = 1
+                nt = 1 if n >= 3 else 0
+            return arr[nv + nt:], arr[:nv], arr[nv:nv + nt]
+
+        ptr, pv, pte = part(pos)
+        ntr, nv, nte = part(neg)
+        return ptr + ntr, pv + nv, pte + nte
+
+    # Sort sessions into positive-majority vs negative-majority buckets for stratified session split
+    pos_g = [g for g in groups if sum(int(x["label"]) for x in g) * 2 >= len(g)]
+    neg_g = [g for g in groups if sum(int(x["label"]) for x in g) * 2 < len(g)]
+    rng.shuffle(pos_g)
+    rng.shuffle(neg_g)
+    train_it, val_it, test_it = [], [], []
+    for bucket in (pos_g, neg_g):
+        if not bucket:
+            continue
+        nv = max(1, int(round(len(bucket) * 0.1)))
+        nt = max(1, int(round(len(bucket) * 0.1)))
+        if nv + nt >= len(bucket):
+            nv = 1 if len(bucket) >= 2 else 0
+            nt = 1 if len(bucket) >= 3 else 0
+        for g in bucket[:nv]:
+            val_it.extend(g)
+        for g in bucket[nv:nv + nt]:
+            test_it.extend(g)
+        for g in bucket[nv + nt:]:
+            train_it.extend(g)
+    return train_it, val_it, test_it
+
+
+def run_incremental_train(
+    base_splits_path,
+    init_pt_dir,
+    live_labeled_path,
+    deploy_dir,
+    state,
+    state_path,
+    dry_run=False,
+    standalone=False,
+    base_model=DEFAULT_BASE_MODEL,
+    standalone_splits_path=DEFAULT_STANDALONE_SPLITS,
+    min_standalone=300,
+    min_class_count=60,
+):
     import numpy as np
     import onnx
     import onnxruntime as ort
@@ -270,7 +341,6 @@ def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, depl
     from torch.utils.data import DataLoader, Dataset
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-    splits = json.load(open(base_splits_path, encoding="utf-8"))
     live_items = []
     if os.path.exists(live_labeled_path):
         with open(live_labeled_path, encoding="utf-8") as f:
@@ -282,11 +352,76 @@ def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, depl
                 if obj.get("label") in (0, 1):
                     live_items.append(obj)
 
-    # 2x upsample real live labeled pairs; keep frozen val/test untouched
-    train_items = list(splits["train"]) + live_items + live_items
-    val_items = splits["val"]
-    test_items = splits["test"]
-    print(f"[retrain] 학습 데이터: base={len(splits['train'])} + live={len(live_items)}×2 -> {len(train_items)} | 동결 val={len(val_items)}, test={len(test_items)}")
+    standalone_first_run = False
+    pending_standalone_splits = None
+    if standalone:
+        if os.path.exists(standalone_splits_path) and os.path.exists(init_pt_dir):
+            # 2nd+ standalone run: keep frozen val/test split and fine-tune incrementally without leakage
+            splits = json.load(open(standalone_splits_path, encoding="utf-8"))
+            val_items = splits["val"]
+            test_items = splits["test"]
+            used_keys = {pair_key(x) for x in (splits["train"] + val_items + test_items)}
+            new_live = [x for x in live_items if pair_key(x) not in used_keys]
+            if not new_live and not dry_run:
+                print("[retrain] frozen split 외 신규 라벨 데이터가 없습니다.")
+                return False
+            train_items = list(splits["train"]) + new_live + new_live
+            epochs = 2
+            lr = 1.5e-5
+            model_src = init_pt_dir
+            local_only = True
+            print(
+                f"[retrain] standalone 증분 학습: base_train={len(splits['train'])} + new_live={len(new_live)}×2 -> {len(train_items)} "
+                f"| 동결 val={len(val_items)}, test={len(test_items)}"
+            )
+        else:
+            # 1st standalone run: zero-base fine-tune from public HF NLI model
+            n_pos = sum(1 for x in live_items if int(x["label"]) == 1)
+            n_neg = sum(1 for x in live_items if int(x["label"]) == 0)
+            if len(live_items) < min_standalone and not dry_run:
+                print(
+                    f"[retrain] 첫 --standalone 학습에는 최소 {min_standalone}건의 라벨 데이터가 필요합니다 "
+                    f"(현재 {len(live_items)}건; 안정적 성능을 위해 500~1,000건 권장)."
+                )
+                return False
+            if (n_pos < min_class_count or n_neg < min_class_count) and not dry_run:
+                print(
+                    f"[retrain] 첫 --standalone 학습에는 클래스별 최소 {min_class_count}건이 필요합니다 "
+                    f"(현재 PROGRESS={n_neg}, LOOP={n_pos})."
+                )
+                return False
+            train_items, val_items, test_items = build_standalone_splits(live_items)
+            pending_standalone_splits = {
+                "train": train_items,
+                "val": val_items,
+                "test": test_items,
+            }
+            standalone_first_run = True
+            epochs = 4
+            lr = 3.5e-5
+            model_src = base_model
+            local_only = False
+            print(
+                f"[retrain] 첫 standalone 학습 데이터: train={len(train_items)} / val={len(val_items)} / test={len(test_items)} "
+                f"(PROGRESS={n_neg}, LOOP={n_pos}, base={base_model})"
+            )
+    else:
+        if not os.path.exists(base_splits_path) or not os.path.exists(init_pt_dir):
+            print("[retrain] 기본 증분 학습에 필요한 base split 또는 PyTorch 체크포인트를 찾지 못했습니다.")
+            print(f"          base_splits={base_splits_path}")
+            print(f"          init_pt={init_pt_dir}")
+            print("          외부 환경에서 수집한 데이터만으로 처음부터 학습하려면 `--standalone` 옵션을 사용하세요.")
+            return False
+        splits = json.load(open(base_splits_path, encoding="utf-8"))
+        # 2x upsample real live labeled pairs; keep frozen val/test untouched
+        train_items = list(splits["train"]) + live_items + live_items
+        val_items = splits["val"]
+        test_items = splits["test"]
+        epochs = 2
+        lr = 1.5e-5
+        model_src = init_pt_dir
+        local_only = True
+        print(f"[retrain] 학습 데이터: base={len(splits['train'])} + live={len(live_items)}×2 -> {len(train_items)} | 동결 val={len(val_items)}, test={len(test_items)}")
 
     if dry_run:
         print("[retrain] DRY_RUN=1: 실제 학습/ONNX 변환/배포는 건너뜁니다.")
@@ -295,15 +430,20 @@ def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, depl
     if check_splash_running():
         print("[retrain] 경고: Splash(:8001)가 실행 중입니다. 메모리 여유를 위해 bs=2/grad_accum=8 및 OOM 시 CPU 폴백을 사용합니다.")
 
-    tok = AutoTokenizer.from_pretrained(init_pt_dir, local_files_only=True)
-    model = AutoModelForSequenceClassification.from_pretrained(init_pt_dir, local_files_only=True)
-
-    # Freeze embeddings + bottom 4 layers (top 8 trainable, matching v25_xs_top8)
-    for p in model.deberta.embeddings.parameters():
-        p.requires_grad = False
-    for layer in model.deberta.encoder.layer[:4]:
-        for p in layer.parameters():
+    def _load_model():
+        m = AutoModelForSequenceClassification.from_pretrained(model_src, local_files_only=local_only)
+        if standalone_first_run:
+            # Cleanly re-initialize classifier head (0=PROGRESS, 1=LOOP) when starting from NLI base
+            m.classifier = nn.Linear(m.config.hidden_size, 2)
+        for p in m.deberta.embeddings.parameters():
             p.requires_grad = False
+        for layer in m.deberta.encoder.layer[:4]:
+            for p in layer.parameters():
+                p.requires_grad = False
+        return m
+
+    tok = AutoTokenizer.from_pretrained(model_src, local_files_only=local_only)
+    model = _load_model()
 
     class PairDS(Dataset):
         def __init__(self, items):
@@ -342,8 +482,6 @@ def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, depl
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     bs, gacc = 2, 8
-    epochs = 2
-    lr = 1.5e-5
     tr_ds = PairDS(train_items)
 
     def train_on(dev):
@@ -387,12 +525,7 @@ def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, depl
             print("[retrain] MPS OOM -> CPU로 자동 폴백해 학습합니다.")
             gc.collect()
             torch.mps.empty_cache()
-            model = AutoModelForSequenceClassification.from_pretrained(init_pt_dir, local_files_only=True)
-            for p in model.deberta.embeddings.parameters():
-                p.requires_grad = False
-            for layer in model.deberta.encoder.layer[:4]:
-                for p in layer.parameters():
-                    p.requires_grad = False
+            model = _load_model()
             device = torch.device("cpu")
             train_on(device)
         else:
@@ -465,12 +598,17 @@ def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, depl
 
     onnx_auc = roc_auc_exact(y_test, onnx_probs)
     med_ms = float(np.median(lat_ms)) if lat_ms else 0.0
-    prev_onnx_auc = float(state.get("last_onnx_auc", 0.8395))
-    print(f"[retrain] 후보 ONNX INT8 Test AUC={onnx_auc:.4f} (기존 {prev_onnx_auc:.4f}) | CPU4T med={med_ms:.2f}ms")
-
-    if onnx_auc < prev_onnx_auc - 0.005 or med_ms > 65.0:
-        print("[retrain] 회귀 가드 미통과! 기존 배포 모델을 유지합니다. (AUC 하락 >0.005 또는 지연 >65ms)")
-        return False
+    if standalone_first_run:
+        print(f"[retrain] 후보 ONNX INT8 Test AUC={onnx_auc:.4f} (첫 standalone 기준 >=0.7000) | CPU4T med={med_ms:.2f}ms")
+        if onnx_auc < 0.70 or med_ms > 65.0:
+            print("[retrain] 첫 standalone 최소 기준 미통과! 기존 배포 모델을 유지합니다. (AUC <0.70 또는 지연 >65ms)")
+            return False
+    else:
+        prev_onnx_auc = float(state.get("last_onnx_auc", 0.8395))
+        print(f"[retrain] 후보 ONNX INT8 Test AUC={onnx_auc:.4f} (기존 {prev_onnx_auc:.4f}) | CPU4T med={med_ms:.2f}ms")
+        if onnx_auc < prev_onnx_auc - 0.005 or med_ms > 65.0:
+            print("[retrain] 회귀 가드 미통과! 기존 배포 모델을 유지합니다. (AUC 하락 >0.005 또는 지연 >65ms)")
+            return False
 
     # Backup existing model and deploy atomically
     prev_dir = deploy_dir + ".prev"
@@ -479,9 +617,15 @@ def run_incremental_train(base_splits_path, init_pt_dir, live_labeled_path, depl
     if os.path.exists(deploy_dir):
         shutil.copytree(deploy_dir, prev_dir)
     os.makedirs(deploy_dir, exist_ok=True)
+    os.makedirs(init_pt_dir, exist_ok=True)
     shutil.copy2(int8_path, os.path.join(deploy_dir, "model.onnx"))
     model.save_pretrained(init_pt_dir)
     tok.save_pretrained(init_pt_dir)
+    if pending_standalone_splits is not None:
+        os.makedirs(os.path.dirname(standalone_splits_path), exist_ok=True)
+        with open(standalone_splits_path, "w", encoding="utf-8") as f:
+            json.dump(pending_standalone_splits, f, ensure_ascii=False)
+        print(f"[retrain] 동결 standalone split 저장됨: {standalone_splits_path} (이후 실행은 자동 증분 학습)")
     for fn in ("tokenizer.json", "config.json"):
         src = os.path.join(init_pt_dir, fn)
         if os.path.exists(src):
@@ -513,6 +657,11 @@ def main():
     ap.add_argument("--deploy-dir", default=DEFAULT_DEPLOY_DIR)
     ap.add_argument("--threshold", type=int, default=100)
     ap.add_argument("--label-mode", choices=["interactive", "auto", "import"], default=None)
+    ap.add_argument("--standalone", action="store_true", help="Train from public HF base using only your collected labeled pairs (no private base split needed); subsequent runs automatically switch to leak-free incremental fine-tuning")
+    ap.add_argument("--standalone-splits", default=DEFAULT_STANDALONE_SPLITS, help="Frozen split file saved after the first --standalone run")
+    ap.add_argument("--min-standalone", type=int, default=300, help="Minimum total labeled pairs required for the first --standalone run")
+    ap.add_argument("--min-class-count", type=int, default=60, help="Minimum labeled pairs per class (PROGRESS/LOOP) for the first --standalone run")
+    ap.add_argument("--base-model", default=DEFAULT_BASE_MODEL, help="Hugging Face base model ID for --standalone training")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--mark-done", action="store_true")
     args = ap.parse_args()
@@ -573,7 +722,13 @@ def main():
 
     ok = run_incremental_train(
         args.base_splits, args.init_pt, args.live_labeled,
-        args.deploy_dir, state, args.state_file, dry_run=args.dry_run,
+        args.deploy_dir, state, args.state_file,
+        dry_run=args.dry_run,
+        standalone=args.standalone,
+        base_model=args.base_model,
+        standalone_splits_path=args.standalone_splits,
+        min_standalone=args.min_standalone,
+        min_class_count=args.min_class_count,
     )
     if ok and not args.dry_run:
         keys = set(state.get("trained_pair_keys") or [])
