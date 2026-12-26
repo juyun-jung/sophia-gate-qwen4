@@ -19,7 +19,8 @@ use crate::logger::{
 use crate::proxy::{
     build_completion_body, build_continuation_prompt, compute_implicit_feedback, drain_sse_events,
     estimate_delta_tokens, find_sse_event_end, format_reason_brief, forward_request_headers,
-    forward_response_headers, hash_last_user_prompt, reason_to_event, AppState, ThinkEndSplitter,
+    forward_response_headers, hash_last_user_prompt, reason_to_event, render_qwen_chatml_prompt,
+    AppState, ThinkEndSplitter,
 };
 use crate::tool_parser::{ParsedEvent, ToolCallStreamParser};
 
@@ -293,6 +294,17 @@ async fn call_apply_template_anthropic(
         .send()
         .await?;
     let status = resp.status();
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        info!(
+            status = %status,
+            api = "anthropic",
+            "upstream /apply-template unavailable; falling back to local Qwen ChatML renderer"
+        );
+        return Ok(render_qwen_chatml_prompt(&payload));
+    }
     let body: Value = resp.json().await?;
     if !status.is_success() {
         anyhow::bail!("apply-template HTTP {status}: {body}");

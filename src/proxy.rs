@@ -1495,6 +1495,128 @@ async fn emit_parsed_events(
     true
 }
 
+/// Fallback Qwen ChatML renderer used only when an upstream server lacks `POST /apply-template`
+/// (e.g., vLLM, SGLang, LM Studio, Ollama returning 404/405/501).
+/// Never runs on Splash / llama-server when `/apply-template` succeeds.
+pub(crate) fn render_qwen_chatml_prompt(payload: &Value) -> String {
+    let content_to_text = |val: Option<&Value>| -> String {
+        match val {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        }
+    };
+
+    let mut out = String::new();
+    let msgs = payload
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let tools = payload
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty());
+
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut start_idx = 0usize;
+    if let Some(first) = msgs.first() {
+        if first.get("role").and_then(|r| r.as_str()) == Some("system") {
+            let s = content_to_text(first.get("content"));
+            if !s.is_empty() {
+                sys_parts.push(s);
+            }
+            start_idx = 1;
+        }
+    }
+    if let Some(tool_list) = tools {
+        let mut block = String::from(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for t in tool_list {
+            if let Ok(line) = serde_json::to_string(t) {
+                block.push_str(&line);
+                block.push('\n');
+            }
+        }
+        block.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+        sys_parts.push(block);
+    }
+    if !sys_parts.is_empty() {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(&sys_parts.join("\n\n"));
+        out.push_str("<|im_end|>\n");
+    }
+
+    for m in &msgs[start_idx..] {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        match role {
+            "tool" => {
+                let body = content_to_text(m.get("content"));
+                out.push_str("<|im_start|>user\n<tool_response>\n");
+                out.push_str(&body);
+                out.push_str("\n</tool_response><|im_end|>\n");
+            }
+            "assistant" => {
+                out.push_str("<|im_start|>assistant\n");
+                if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+                    if !rc.is_empty() {
+                        out.push_str("<think>\n");
+                        out.push_str(rc);
+                        if !rc.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("</think>\n\n");
+                    }
+                }
+                let text = content_to_text(m.get("content"));
+                if !text.is_empty() {
+                    out.push_str(&text);
+                }
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let name = tc
+                            .pointer("/function/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        let args_val = match tc.pointer("/function/arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!(s))
+                            }
+                            Some(v) => v.clone(),
+                            None => json!({}),
+                        };
+                        let call_obj = json!({ "name": name, "arguments": args_val });
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("<tool_call>\n");
+                        out.push_str(&call_obj.to_string());
+                        out.push_str("\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            other => {
+                let body = content_to_text(m.get("content"));
+                out.push_str("<|im_start|>");
+                out.push_str(other);
+                out.push('\n');
+                out.push_str(&body);
+                out.push_str("<|im_end|>\n");
+            }
+        }
+    }
+
+    out.push_str("<|im_start|>assistant\n<think>\n");
+    out
+}
+
 async fn call_apply_template(
     state: &AppState,
     fwd_headers: &reqwest::header::HeaderMap,
@@ -1514,6 +1636,7 @@ async fn call_apply_template(
         }
     }
     payload.insert("add_generation_prompt".to_string(), json!(true));
+    let payload_val = Value::Object(payload);
 
     let url = format!(
         "{}/apply-template",
@@ -1523,10 +1646,20 @@ async fn call_apply_template(
         .client
         .post(&url)
         .headers(fwd_headers.clone())
-        .json(&Value::Object(payload))
+        .json(&payload_val)
         .send()
         .await?;
     let status = resp.status();
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        info!(
+            status = %status,
+            "upstream /apply-template unavailable; falling back to local Qwen ChatML renderer"
+        );
+        return Ok(render_qwen_chatml_prompt(&payload_val));
+    }
     let body: Value = resp.json().await?;
     if !status.is_success() {
         anyhow::bail!("apply-template HTTP {status}: {body}");
@@ -2163,6 +2296,95 @@ mod tests {
         let rec: Value = serde_json::from_str(content.lines().next().unwrap()).unwrap();
         assert_eq!(rec["implicit_feedback"], "client_aborted");
         let _ = tokio::fs::remove_file(&hp_path).await;
+        let _ = tokio::fs::remove_file(&log_path).await;
+    }
+
+    #[test]
+    fn renders_qwen_chatml_fallback_prompt() {
+        let payload = json!({
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "system", "content": "You are concise."},
+                {"role": "user", "content": "check server"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Let me call ping.",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "pong"}
+            ]
+        });
+        let rendered = render_qwen_chatml_prompt(&payload);
+        assert!(rendered.starts_with("<|im_start|>system\nYou are concise."));
+        assert!(rendered.contains("<tools>"));
+        assert!(rendered.contains("\"name\":\"ping\""));
+        assert!(rendered.contains("<|im_start|>user\ncheck server<|im_end|>\n"));
+        assert!(rendered.contains("<think>\nLet me call ping.\n</think>\n"));
+        assert!(rendered.contains("<tool_call>\n"));
+        assert!(rendered.contains("<tool_response>\npong\n</tool_response><|im_end|>\n"));
+        assert!(rendered.ends_with("<|im_start|>assistant\n<think>\n"));
+    }
+
+    #[tokio::test]
+    async fn hard_escape_falls_back_to_local_chatml_when_apply_template_404() {
+        // Mock upstream intentionally omits `/apply-template` (returns 404 like vLLM/LM Studio/Ollama)
+        let mock_app = Router::new()
+            .route("/v1/chat/completions", post(mock_chat))
+            .route(
+                "/v1/completions",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                    assert!(prompt.contains("<|im_start|>user\nlist home dir<|im_end|>"));
+                    assert!(prompt.contains("<|im_start|>assistant\n<think>\n"));
+                    assert!(prompt.contains("</think>\n"));
+                    let out = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices": [{"text": "Recovered via ChatML fallback."}]})
+                    );
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(out))
+                        .unwrap()
+                }),
+            );
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_chatml_fallback_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState {
+            config: Arc::new(test_config(format!("http://{mock_addr}"), log_path.clone(), 0)),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let proxy_app = build_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await.unwrap() });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "local/test",
+                "stream": true,
+                "messages": [{"role": "user", "content": "list home dir"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_sse = resp.text().await.unwrap();
+        assert!(raw_sse.contains("sophia-gate: hard escape"));
+        assert!(raw_sse.contains("Recovered via ChatML fallback."));
         let _ = tokio::fs::remove_file(&log_path).await;
     }
 }

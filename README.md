@@ -69,18 +69,20 @@ Evaluated on frozen hold-out splits and a 46-trace streaming simulation (thresho
 
 ## Compatibility
 
-- **APIs supported**:
-  - OpenAI Chat Completions (`/v1/chat/completions`, streaming)
-  - Anthropic Messages (`/v1/messages`, streaming — automatically rewrites `thinking.display` from `"omitted"` / `"updates"` to `"summarized"` so the upstream emits raw `thinking_delta` text to inspect)
-- **Primary tested stack**:
-  - Apple Silicon macOS (M-series)
-  - Local quantized **Qwen4-35B-A3B** served by Splash (OpenAI/Anthropic-compatible upstream)
-  - Clients such as **Claude Code CLI** and benchmark scripts
-- **Other platforms & backends**:
-  - Works on **macOS / Linux (`arm64` or `x86_64`)** anywhere Rust and `onnxruntime` build.
+> **Verified Stack Only:** In practice, this project has **only been verified with Splash + Claude Code CLI** (and our OpenAI-compatible benchmark scripts). All other upstream servers (`llama-server`, vLLM, SGLang, LM Studio, Ollama) and agents (OpenCode, Cline, Roo Code, Aider, Codex CLI, etc.) are **untested in live environments** and listed based on protocol compatibility only.
+
+- **APIs & agents supported**:
+  - **OpenAI Chat Completions (`/v1/chat/completions`, streaming)** — protocol-compatible with OpenAI-style agents (e.g., OpenCode, Cline, Roo Code, Aider, Continue, Goose, OpenHands, Hermes; untested live).
+  - **Anthropic Messages (`/v1/messages`, streaming)** — verified with **Claude Code CLI** (automatically rewrites `thinking.display` from `"omitted"` / `"updates"` to `"summarized"` so raw `thinking_delta` text is streamed to inspect).
+  - **OpenAI Responses API (`/v1/responses`)** — currently passed through without loop gating. **Codex CLI** users should configure `wire_api = "chat"` in `~/.codex/config.toml` to route requests through `/v1/chat/completions`.
+- **Upstream server binaries**:
+  - **Splash**: primary tested and fully supported.
+  - **`llama.cpp` (`llama-server`)**: supports `/apply-template`, `/v1/completions`, and reasoning streaming (expected compatible; not directly benchmarked here).
+  - **vLLM / SGLang / LM Studio / Ollama**: if the upstream returns `404`/`405`/`501` for `/apply-template`, `sophia-gate` automatically falls back to a built-in **Qwen ChatML** prompt renderer (zero impact on Splash / `llama-server`). Still requires streamed raw reasoning (`reasoning_content`, `<think>...</think>`, or `thinking_delta`) and `/v1/completions` continuation; KV-cache prefix reuse may be lower on non-Qwen chat templates.
+- **Platforms & hardware**:
+  - Tested on Apple Silicon macOS (M-series) with quantized **Qwen4-35B-A3B**; works on **macOS / Linux (`arm64` or `x86_64`)** wherever Rust and `onnxruntime` build.
   - Because the verifier runs purely on CPU, it uses **zero GPU VRAM** and does not compete with the LLM's Metal/CUDA memory.
-  - Upstream servers **must** stream raw reasoning text (`reasoning_content`, `<think>...</think>`, or Anthropic `thinking_delta`) and support continuation via `/v1/completions` for Soft Pivot / Hard Escape.
-  - `model.onnx` is tuned on Qwen4/QwQ/DeepSeek-R1/s1k-style reasoning traces; other model families may benefit from threshold tuning or incremental retraining (`scripts/retrain_v25.py`).
+  - `model.onnx` is tuned on Qwen4/QwQ/DeepSeek-R1/s1k-style reasoning traces; other model families may benefit from threshold tuning or custom retraining (`scripts/retrain_v25.py`).
 
 ---
 
