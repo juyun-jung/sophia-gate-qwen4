@@ -110,7 +110,51 @@ Then point your client to `http://127.0.0.1:8000`.
 - `SOPHIA_LOG_PATH` (default `~/.cache/sophia-gate/sophia_traces.jsonl`): JSONL trace log of interventions.
 - `SOPHIA_LOG_UNCERTAIN` (default **`false`**): Opt-in collector for borderline/intervention/high-revisit pairs written to `SOPHIA_HARD_PAIRS_PATH`. See the optional retraining section below.
 - `--no-verifier`: Disable Stage-2 DeBERTa verifier and fall back to legacy Stage-1 cosine streak gating.
-- `--verifier-hit-threshold`, `--verifier-soft-threshold`, `--verifier-soft-hits`, `--verifier-hard-hits`: Tune sensitivity.
+
+### Tuning Parameters & Presets
+All flags also accept their matching `SOPHIA_*` environment variable.
+
+#### Stage 1 — Candidate Filter & Block Splitting
+| Flag (`ENV`) | Default | Effect |
+|---|---:|---|
+| `--stage1-sim-threshold` (`SOPHIA_STAGE1_SIM_THRESHOLD`) | `0.82` | Cosine threshold to invoke Stage 2. Higher = fewer verifier calls; lower = checks more blocks. |
+| `--stage1-revisit-min` (`SOPHIA_STAGE1_REVISIT_MIN`) | `2` | Minimum revisits in the window before calling Stage 2. |
+| `--history-window` (`SOPHIA_HISTORY_WINDOW`) | `25` | Sliding window size for non-adjacent cycles (`A → B → A → B`). |
+| `--min-block-chars` / `--max-block-chars` | `60` / `500` | Min/max thought block length when splitting without discourse markers. |
+
+#### Stage 2 — DeBERTa Loop Verifier
+| Flag (`ENV`) | Default | Effect |
+|---|---:|---|
+| `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.25` | `P(LOOP)` threshold counted as a cumulative hit. Higher = fewer false positives. |
+| `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`) | `0.59` | Single-block `P(LOOP)` threshold for immediate Soft Pivot. |
+| `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
+| `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape. Raise to `4+` to be more conservative. |
+| `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
+
+#### SafetyNet & Early Exit
+| Flag (`ENV`) | Default | Effect |
+|---|---:|---|
+| `--safetynet-revisit` (`SOPHIA_SAFETYNET_REVISIT`) | `10` | Revisit count within the window that forces Hard Escape (with min prob). |
+| `--safetynet-min-prob` (`SOPHIA_SAFETYNET_MIN_PROB`) | `0.15` | Minimum `P(LOOP)` required alongside `--safetynet-revisit`. |
+| `--safetynet-streak` (`SOPHIA_SAFETYNET_STREAK`) | `4` | Consecutive blocks `>= --sim-threshold` (`0.85`) that force Hard Escape. |
+| `--answer-convergence-trigger` (`SOPHIA_ANSWER_CONVERGENCE_TRIGGER`) | `3` | Consecutive identical candidate answers before early exit (`0` disables). |
+
+#### Intervention & Budget
+| Flag (`ENV`) | Default | Effect |
+|---|---:|---|
+| `--max-pivots` (`SOPHIA_MAX_PIVOTS`) | `1` | Soft Pivots allowed before Hard Escape (`0` jumps straight to Hard Escape). |
+| `--pivot-presence-penalty` (`SOPHIA_PIVOT_PRESENCE_PENALTY`) | `0.25` | `presence_penalty` floor applied during Soft Pivot continuation. |
+| `--pivot-text` / `--escape-text` | English default | Custom Soft Pivot / Hard Escape prompt text (e.g., localize for non-English models). |
+| `--no-dynamic-budget` (`SOPHIA_DYNAMIC_BUDGET=false`) | auto-inject `true` | Disable automatic `thinking_token_budget` injection on OpenAI requests that omit it. |
+
+#### Quick Presets
+```bash
+# Conservative (minimize interruptions on hard math/coding)
+--verifier-hit-threshold 0.35 --verifier-hard-hits 4 --safetynet-revisit 12 --answer-convergence-trigger 0
+
+# Aggressive (prioritize token and latency savings)
+--verifier-hit-threshold 0.20 --verifier-hard-hits 2 --max-pivots 0
+```
 
 ### Viewing Interventions in Claude Code CLI
 `sophia-gate` injects notices like `[sophia-gate: soft pivot #1 (...), redirecting]` and `[sophia-gate: hard escape (...), finalizing]` directly into `thinking_delta` (visible with `Ctrl+O`). You can also tail the live log or read `sophia_traces.jsonl` from a `statusLine` script.
