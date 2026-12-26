@@ -51,6 +51,8 @@ Evaluated on frozen hold-out splits and a 46-trace streaming simulation (thresho
   - **Not tested outside reasoning-token streaming**: If an upstream model suppresses or omits raw thinking tokens, or does not support `/v1/completions` continuation, Stage 2 / Soft Pivot / Hard Escape cannot operate.
   - **No training data included**: Only the compiled ONNX verifier weights and code are published.
 
+> **Disclaimer (Coding & Agentic Tasks):** The bundled `v2.6` verifier was primarily trained and evaluated on math, science, and general reasoning traces — **not** specifically on coding or multi-turn agentic workflows. Performance on coding benchmarks (e.g., LiveCodeBench) and real-world coding agents (where legitimate iterative debugging can look like repetition, and where tool-call loops happen across turns rather than inside a single `<think>` block) is currently unvalidated and **may be disappointing**. Use it only as a lightweight helper to curb runaway single-turn thinking loops, not as a general-purpose agent loop guard.
+
 ---
 
 ## Compatibility
