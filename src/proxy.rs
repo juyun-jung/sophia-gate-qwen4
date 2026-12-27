@@ -1086,7 +1086,23 @@ async fn run_gated_stream(
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut escalated = false;
 
-                'pivot_loop: while let Some(item) = comp_stream.next().await {
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                keepalive.tick().await;
+                'pivot_loop: loop {
+                    let item = tokio::select! {
+                        next = comp_stream.next() => match next {
+                            Some(it) => it,
+                            None => break,
+                        },
+                        _ = keepalive.tick() => {
+                            if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                                client_aborted = true;
+                                break 'intervene;
+                            }
+                            continue;
+                        }
+                    };
+                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1327,7 +1343,23 @@ async fn run_gated_stream(
                 let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
 
-                while let Some(item) = comp_stream.next().await {
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                keepalive.tick().await;
+                loop {
+                    let item = tokio::select! {
+                        next = comp_stream.next() => match next {
+                            Some(it) => it,
+                            None => break,
+                        },
+                        _ = keepalive.tick() => {
+                            if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                                client_aborted = true;
+                                break 'intervene;
+                            }
+                            continue;
+                        }
+                    };
+                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {

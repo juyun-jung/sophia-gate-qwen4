@@ -28,62 +28,144 @@ fn anthropic_sse_bytes(event: &str, payload: &Value) -> Bytes {
     Bytes::from(format!("event: {event}\ndata: {payload}\n\n"))
 }
 
+fn media_content_apart(parts: Vec<Value>) -> Value {
+    if parts.len() > 1 {
+        Value::Array(parts)
+    } else if let Some(first) = parts.into_iter().next() {
+        first
+            .get("text")
+            .cloned()
+            .unwrap_or_else(|| json!(""))
+    } else {
+        json!("")
+    }
+}
+
+fn convert_system_content(value: &Value) -> Option<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    match value {
+        Value::String(s) => {
+            if !s.starts_with("x-anthropic-billing-header") {
+                parts.push(json!({ "type": "text", "text": s }));
+            }
+        }
+        Value::Array(arr) => {
+            for p in arr {
+                if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                        if !t.starts_with("x-anthropic-billing-header") {
+                            parts.push(json!({ "type": "text", "text": t }));
+                        }
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    let has_non_empty = parts.iter().any(|p| {
+        p.get("text")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    });
+    if !has_non_empty {
+        return None;
+    }
+    Some(media_content_apart(parts))
+}
+
+fn convert_text_or_blocks(value: &Value) -> Value {
+    match value {
+        Value::String(s) => json!(s),
+        Value::Array(arr) => {
+            let mut parts: Vec<Value> = Vec::new();
+            for b in arr {
+                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                        parts.push(json!({ "type": "text", "text": t }));
+                    }
+                } else if let Some(v) = b.get("text").and_then(|v| v.as_str()) {
+                    parts.push(json!({ "type": "text", "text": v }));
+                }
+            }
+            if parts.is_empty() && !arr.is_empty() {
+                Value::String(value.to_string())
+            } else {
+                media_content_apart(parts)
+            }
+        }
+        Value::Null => json!(""),
+        other => json!(other.to_string()),
+    }
+}
+
+fn extract_preserve_thinking(body: &Value) -> bool {
+    body.pointer("/context_management/edits")
+        .and_then(|v| v.as_array())
+        .map(|edits| {
+            edits.iter().any(|edit| {
+                edit.get("type").and_then(|v| v.as_str()) == Some("clear_thinking_20251015")
+                    && edit.get("keep").and_then(|v| v.as_str()) == Some("all")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn convert_tool_choice(choice: &Value) -> Option<(bool, Value)> {
+    let kind = choice.get("type").and_then(|v| v.as_str())?;
+    let disable_parallel = choice
+        .get("disable_parallel_tool_use")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let tc = match kind {
+        "auto" => json!("auto"),
+        "any" => json!("required"),
+        "none" => json!("none"),
+        "tool" => {
+            let name = choice.get("name").and_then(|v| v.as_str())?;
+            json!({ "type": "function", "function": { "name": name } })
+        }
+        _ => return None,
+    };
+    Some((!disable_parallel, tc))
+}
+
 /// Convert an Anthropic `/v1/messages` request body into an OpenAI-style payload
-/// suitable for Splash `POST /apply-template`.
+/// suitable for Splash `POST /apply-template`, matching Splash's `dialects/anthropic.py`
+/// 1-to-1 so the rendered KV-cache prefix hits identically.
 pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
     let mut messages: Vec<Value> = Vec::new();
 
-    // Top-level system (string or list of text blocks, stripping Claude Code billing header)
+    // Top-level system (matches Splash `_system_content`: strips billing header, preserves parts)
     if let Some(sys) = body.get("system") {
-        let sys_text = match sys {
-            Value::String(s) if !s.starts_with("x-anthropic-billing-header") => Some(s.clone()),
-            Value::Array(parts) => {
-                let texts: Vec<&str> = parts
-                    .iter()
-                    .filter_map(|p| {
-                        if p.get("type").and_then(|t| t.as_str()) == Some("text") {
-                            p.get("text")
-                                .and_then(|t| t.as_str())
-                                .filter(|t| !t.starts_with("x-anthropic-billing-header") && !t.is_empty())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if texts.is_empty() {
-                    None
-                } else {
-                    Some(texts.join("\n\n"))
-                }
-            }
-            _ => None,
-        };
-        if let Some(text) = sys_text {
-            messages.push(json!({ "role": "system", "content": text }));
+        if let Some(content) = convert_system_content(sys) {
+            messages.push(json!({ "role": "system", "content": content }));
         }
     }
 
-    let mut has_past_reasoning = false;
     if let Some(src_msgs) = body.get("messages").and_then(|v| v.as_array()) {
         for m in src_msgs {
             let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match m.get("content") {
                 Some(Value::String(s)) => {
-                    if role == "system" && s.starts_with("x-anthropic-billing-header") {
-                        continue;
+                    if role == "system" {
+                        if let Some(content) = convert_system_content(&Value::String(s.clone())) {
+                            messages.push(json!({ "role": "system", "content": content }));
+                        }
+                    } else {
+                        messages.push(json!({ "role": role, "content": s }));
                     }
-                    messages.push(json!({ "role": role, "content": s }));
                 }
                 Some(Value::Array(blocks)) => {
                     if role == "assistant" {
-                        let mut text_parts: Vec<String> = Vec::new();
+                        let mut text_parts: Vec<Value> = Vec::new();
                         let mut reasoning_parts: Vec<String> = Vec::new();
                         let mut tool_calls: Vec<Value> = Vec::new();
                         for b in blocks {
                             match b.get("type").and_then(|t| t.as_str()) {
                                 Some("text") => {
                                     if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                                        text_parts.push(t.to_string());
+                                        text_parts.push(json!({ "type": "text", "text": t }));
                                     }
                                 }
                                 Some("thinking") => {
@@ -97,11 +179,13 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
                                     let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
                                     let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
                                     let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
-                                    let args = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_string());
+                                    let mut fn_obj = Map::new();
+                                    fn_obj.insert("name".to_string(), json!(name));
+                                    fn_obj.insert("arguments".to_string(), input);
                                     tool_calls.push(json!({
                                         "id": id,
                                         "type": "function",
-                                        "function": { "name": name, "arguments": args }
+                                        "function": Value::Object(fn_obj)
                                     }));
                                 }
                                 _ => {}
@@ -109,48 +193,48 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
                         }
                         let mut out_msg = Map::new();
                         out_msg.insert("role".to_string(), json!("assistant"));
-                        out_msg.insert("content".to_string(), json!(text_parts.join("")));
+                        out_msg.insert("content".to_string(), media_content_apart(text_parts));
                         if !reasoning_parts.is_empty() {
-                            has_past_reasoning = true;
-                            out_msg.insert("reasoning_content".to_string(), json!(reasoning_parts.join("\n")));
+                            out_msg.insert(
+                                "reasoning_content".to_string(),
+                                json!(reasoning_parts.join("")),
+                            );
                         }
                         if !tool_calls.is_empty() {
                             out_msg.insert("tool_calls".to_string(), Value::Array(tool_calls));
                         }
                         messages.push(Value::Object(out_msg));
                     } else if role == "system" {
-                        let texts: Vec<&str> = blocks
-                            .iter()
-                            .filter_map(|b| {
-                                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                    b.get("text")
-                                        .and_then(|t| t.as_str())
-                                        .filter(|t| !t.starts_with("x-anthropic-billing-header") && !t.is_empty())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if !texts.is_empty() {
-                            messages.push(json!({ "role": "system", "content": texts.join("\n\n") }));
+                        if let Some(content) = convert_system_content(&Value::Array(blocks.clone())) {
+                            messages.push(json!({ "role": "system", "content": content }));
                         }
                     } else {
-                        let mut text_parts: Vec<String> = Vec::new();
+                        let mut tool_results: Vec<Value> = Vec::new();
+                        let mut user_parts: Vec<Value> = Vec::new();
                         for b in blocks {
                             match b.get("type").and_then(|t| t.as_str()) {
                                 Some("tool_result") => {
                                     let id = b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("call_0");
-                                    let content = match b.get("content") {
-                                        Some(Value::String(s)) => s.clone(),
-                                        Some(Value::Array(arr)) => arr
-                                            .iter()
-                                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                        Some(v) => v.to_string(),
-                                        None => String::new(),
-                                    };
-                                    messages.push(json!({
+                                    let is_error = b
+                                        .get("is_error")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    let mut content = b
+                                        .get("content")
+                                        .map(convert_text_or_blocks)
+                                        .unwrap_or_else(|| json!(""));
+                                    if is_error {
+                                        let prefix = "Tool execution failed:\n";
+                                        content = match content {
+                                            Value::String(s) => Value::String(format!("{prefix}{s}")),
+                                            Value::Array(mut arr) => {
+                                                arr.insert(0, json!({ "type": "text", "text": prefix }));
+                                                Value::Array(arr)
+                                            }
+                                            other => other,
+                                        };
+                                    }
+                                    tool_results.push(json!({
                                         "role": "tool",
                                         "tool_call_id": id,
                                         "content": content
@@ -158,16 +242,19 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
                                 }
                                 Some("text") => {
                                     if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                                        text_parts.push(t.to_string());
+                                        user_parts.push(json!({ "type": "text", "text": t }));
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        if !text_parts.is_empty() {
+                        // Match Splash `_message`: emit tool_results before the user message.
+                        let has_tool_results = !tool_results.is_empty();
+                        messages.extend(tool_results);
+                        if !user_parts.is_empty() || !has_tool_results {
                             messages.push(json!({
                                 "role": role,
-                                "content": text_parts.join("\n")
+                                "content": media_content_apart(user_parts)
                             }));
                         }
                     }
@@ -188,18 +275,24 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
                 .iter()
                 .filter_map(|t| {
                     let name = t.get("name").and_then(|v| v.as_str())?;
-                    let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    // Preserve exact Chat key order: name, description, parameters, strict.
+                    let mut function = Map::new();
+                    function.insert("name".to_string(), json!(name));
+                    if let Some(desc) = t.get("description").and_then(|v| v.as_str()) {
+                        function.insert("description".to_string(), json!(desc));
+                    }
                     let params = t
                         .get("input_schema")
+                        .filter(|v| !v.is_null())
                         .cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                        .unwrap_or_else(|| json!({}));
+                    function.insert("parameters".to_string(), params);
+                    if let Some(strict) = t.get("strict") {
+                        function.insert("strict".to_string(), strict.clone());
+                    }
                     Some(json!({
                         "type": "function",
-                        "function": {
-                            "name": name,
-                            "description": desc,
-                            "parameters": params
-                        }
+                        "function": Value::Object(function)
                     }))
                 })
                 .collect();
@@ -208,20 +301,34 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
             }
         }
     }
-    // Preserve reasoning_effort and preserve_thinking so /apply-template matches Splash's KV cache prefix.
-    if let Some(effort) = body
+    if extract_preserve_thinking(body) {
+        payload.insert("preserve_thinking".to_string(), json!(true));
+    }
+    // Match Splash `_thinking(body.get("thinking"), effort)`: default effort="high",
+    // "none" when thinking is absent or disabled.
+    let effort = body
         .pointer("/output_config/effort")
         .or_else(|| body.get("effort"))
         .and_then(|v| v.as_str())
-    {
-        payload.insert("reasoning_effort".to_string(), json!(effort));
-    }
-    if has_past_reasoning {
-        payload.insert("preserve_thinking".to_string(), json!(true));
-    }
+        .unwrap_or("high");
+    let reasoning_effort = match body.get("thinking") {
+        None | Some(Value::Null) => "none",
+        Some(t) if t.get("type").and_then(|v| v.as_str()) == Some("disabled") => "none",
+        Some(_) => effort,
+    };
+    payload.insert("reasoning_effort".to_string(), json!(reasoning_effort));
     if let Some(kwargs) = body.get("chat_template_kwargs") {
         if !kwargs.is_null() {
             payload.insert("chat_template_kwargs".to_string(), kwargs.clone());
+        }
+    }
+    if let Some(tc) = body.get("tool_choice").and_then(convert_tool_choice) {
+        payload.insert("parallel_tool_calls".to_string(), json!(tc.0));
+        payload.insert("tool_choice".to_string(), tc.1);
+    }
+    if let Some(salt) = body.get("cache_salt") {
+        if !salt.is_null() {
+            payload.insert("cache_salt".to_string(), salt.clone());
         }
     }
     payload.insert("add_generation_prompt".to_string(), json!(true));
@@ -882,7 +989,24 @@ async fn run_gated_anthropic_stream(
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut escalated = false;
 
-                'pivot_loop: while let Some(item) = comp_stream.next().await {
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                keepalive.tick().await;
+                'pivot_loop: loop {
+                    let item = tokio::select! {
+                        next = comp_stream.next() => match next {
+                            Some(it) => it,
+                            None => break,
+                        },
+                        _ = keepalive.tick() => {
+                            let ping = json!({ "type": "ping" });
+                            if tx.send(Ok(anthropic_sse_bytes("ping", &ping))).await.is_err() {
+                                client_aborted = true;
+                                break 'intervene;
+                            }
+                            continue;
+                        }
+                    };
+                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1059,7 +1183,24 @@ async fn run_gated_anthropic_stream(
                 let mut parser = ToolCallStreamParser::with_tools(tools.as_ref());
                 let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
-                while let Some(item) = comp_stream.next().await {
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                keepalive.tick().await;
+                loop {
+                    let item = tokio::select! {
+                        next = comp_stream.next() => match next {
+                            Some(it) => it,
+                            None => break,
+                        },
+                        _ = keepalive.tick() => {
+                            let ping = json!({ "type": "ping" });
+                            if tx.send(Ok(anthropic_sse_bytes("ping", &ping))).await.is_err() {
+                                client_aborted = true;
+                                break 'intervene;
+                            }
+                            continue;
+                        }
+                    };
+                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1333,7 +1474,11 @@ mod tests {
     fn converts_anthropic_system_and_tool_blocks() {
         let out = anthropic_to_template_payload(&json!({
             "model": "local/test",
+            "thinking": {"type": "adaptive"},
             "output_config": {"effort": "high"},
+            "context_management": {
+                "edits": [{"type": "clear_thinking_20251015", "keep": "all"}]
+            },
             "system": [
                 {"type": "text", "text": "x-anthropic-billing-header: xyz"},
                 {"type": "text", "text": "Be concise."}
@@ -1358,8 +1503,65 @@ mod tests {
         assert_eq!(msgs[2]["role"], "assistant");
         assert_eq!(msgs[2]["reasoning_content"], "I should list files first.");
         assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "Bash");
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["arguments"], json!({"command": "ls"}));
         assert_eq!(msgs[3]["role"], "tool");
         assert_eq!(msgs[3]["tool_call_id"], "tu_1");
+    }
+
+    #[test]
+    fn matches_splash_prefix_parity_for_multipart_system_tools_and_effort() {
+        let out = anthropic_to_template_payload(&json!({
+            "model": "local/test",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: secret"},
+                {"type": "text", "text": "Part A."},
+                {"type": "text", "text": "Part B."}
+            ],
+            "tools": [{
+                "name": "Alpha",
+                "input_schema": {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "integer"}}},
+                "strict": true
+            }],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "after"},
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "boom"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "first."},
+                    {"type": "thinking", "thinking": "second."}
+                ]}
+            ]
+        }));
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(out["reasoning_effort"], "none");
+        assert!(out.get("preserve_thinking").is_none());
+        assert_eq!(msgs[0]["content"], json!([
+            {"type": "text", "text": "Part A."},
+            {"type": "text", "text": "Part B."}
+        ]));
+        // tool_result emitted before user text, with error prefix
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["content"], "Tool execution failed:\nboom");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"], "after");
+        // reasoning parts joined with ""
+        assert_eq!(msgs[3]["reasoning_content"], "first.second.");
+        // tools omit missing description and preserve exact key order
+        let fn_keys: Vec<&str> = out["tools"][0]["function"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(fn_keys, vec!["name", "parameters", "strict"]);
+        let prop_keys: Vec<&str> = out["tools"][0]["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(prop_keys, vec!["z", "a"]);
     }
 
     #[test]
