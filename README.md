@@ -21,49 +21,60 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 - **Loop prevention rate**: Extreme loops **`94.1%`**, severe loops **`85.0%`**, all loops **`69.2%`** *(or **`84.6%`** including Soft Pivot)*.
 - **False-positive rate**: **`0%` (`0/20`)** on Hard Escape in the 46-trace streaming test *(intervenes only after repeated confirmation, not on a single spike)*.
 
-*(Indicative estimates from small samples: 46-trace streaming test and `N=79` live replay.)*
+*(Indicative estimates from small samples: 46-trace streaming test and `N=79` live replay — both measured on `v2.6`, not yet re-run on `v2.7`.)*
 
 ---
 
-## Included Model (`v2.6` INT8 ONNX)
+## Critical Bug Fixes (`v2.6` → `v2.7`)
+
+> **Honest notice:** The previous release (`v2.6`) had **critical bugs** affecting Splash-backed runs and long coding traces. If you were running `v2.6`, please upgrade and rebuild:
+
+1. **Broken Soft Pivot on Splash (`/v1/completions` stripped `</think>`):**
+   Splash's `/v1/completions` endpoint decodes with `skip_special_tokens=True` and strips Qwen4's `</think>` special token. With the old default (`--max-pivots 1`), any turn that finished after a Soft Pivot lost its `</think>` boundary — trapping 100% of the final response (and tool calls) inside `reasoning_content` / `thinking` with empty `content`, and occasionally triggering a false Hard Escape mid-final-answer. **Fix:** Default `--max-pivots` is now **`0`** (direct Hard Escape, where `sophia-gate` explicitly inserts `</think>`). Pass `--max-pivots 1` only on upstreams that preserve `</think>`.
+2. **Broken tool calls on Splash Hard Escape (`<tool_call>` stripped):**
+   Splash `/v1/completions` also strips `<tool_call>` and `</tool_call>` special tokens, leaving Qwen XML `<function=NAME>...</function>` blocks unparsed as plain text in `v2.6`. **Fix:** `src/tool_parser.rs` now parses bare `<function=...>` blocks whitelisted against the request's declared tool names (wrapped `<tool_call>` takes precedence; undeclared tags pass through as plain text).
+3. **High false-positive rate on long coding traces:**
+   Unbounded `verifier_hits` accumulation across long traces, `SafetyNet` streak4 overriding low DeBERTa probabilities (`p < 0.15`), overly broad `answer_convergence` matching sample test-case checks (e.g., `"But actual answer is 4"`), and code-drafting edits triggering loop hits all caused premature cutoffs. **Fix:** Sliding-window `--verifier-hit-window 30`, `safetynet_min_prob` guard on streak4, strict final-answer markers with 15-block expiry, code-drafting `jaccard < 0.85` guard, and `v2.7` retraining.
+
+---
+
+## Included Model (`v2.7` INT8 ONNX)
 
 Located at [`models/deberta-v3-loop-v25/`](models/deberta-v3-loop-v25/) *(the `v25` directory and `retrain_v25.py` script names are retained for backwards compatibility)*:
 - `model.onnx` (~83 MB, dynamic INT8 quantized)
 - `tokenizer.json` (~8.3 MB)
 - `config.json`, `export_meta.json`
 
-Base model: [`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`](https://huggingface.co/MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary) (cleanly re-initialized classification head: `0 = PROGRESS`, `1 = LOOP`), trained on a mix of reasoning-trace loop pairs (`2,015` base rows) and `383` live Qwen4 hard pairs (`370` blind-labeled + `13` high-confidence intervention pairs).
+Base model: [`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`](https://huggingface.co/MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary) (cleanly re-initialized classification head: `0 = PROGRESS`, `1 = LOOP`), trained on `2,015` base reasoning pairs plus `663` live Qwen4 hard pairs (including `293` newly blind-labeled coding hard pairs). **Raw coding, GPQA-Diamond, and HealthBench training traces are excluded from the repository** (`data/splits_v25_public.json` remains unchanged).
 
 ---
 
 ## Measured Performance (Honest Summary)
 
-Evaluated on frozen hold-out splits and a 46-trace streaming simulation (thresholds: `hit=0.25`, `soft=0.59`, `safetynet_min_prob=0.15`):
+Evaluated on frozen hold-out splits (`v2.7`, `n = 174` val / `n = 168` test):
 
-| Metric | Value | Notes |
-|---|---:|---|
-| Validation AUC (PyTorch FP32) | `0.8124` | `n = 174` frozen val pairs |
-| Test AUC (PyTorch FP32) | `0.8510` | `n = 168` frozen test pairs |
-| Test AUC (ONNX INT8) | `0.8354` | Slightly below `v2.5` (`0.8395`), passed regression guard |
-| Test PR-AUC (ONNX INT8) | `0.7407` | `R@0/2/5% FPR = 0.231 / 0.308 / 0.404` |
-| `local_qwen4` Test slice AUC | `0.6444` | Very small slice (`n = 18`, `3` positives) — high variance |
-| Ordinary prompt false alarms (`Ord50 > 0.25`) | `11 / 50` | Reduced from `13 / 50` in `v2.5` |
-| 46-Trace Streaming — Detection | `Hard 18/26`, `Sev 17/20`, `Ext 16/17` | `ExtMiss = 5.9%` |
-| 46-Trace Streaming — False Positives | `NormFP 4`, `TrueFP 0 / 20` | `0.0%` true FP in streaming test (down from `1` in `v2.5`) |
-| 46-Trace Streaming — Tokens Saved | `67.8%` | Extreme-loop token reduction |
-| CPU Latency (4 threads, Apple Silicon) | `42.8 ms` median | Only runs on Stage-1 candidate blocks |
+| Metric | Value (`v2.7`) | Previous (`v2.6`) | Notes |
+|---|---:|---:|---|
+| Validation AUC (PyTorch FP32) | `0.7997` | `0.8124` | `n = 174` frozen val pairs |
+| Test AUC (PyTorch FP32) | `0.8868` | `0.8510` | `n = 168` frozen test pairs (`+0.0358`) |
+| Test AUC (ONNX INT8) | `0.8740` | `0.8354` | `n = 168` frozen test pairs (`+0.0386`) |
+| Test PR-AUC (ONNX INT8) | `0.7880` | `0.7407` | `+0.0473` |
+| Ordinary prompt false alarms (`Ord50 > 0.25`) | `12 / 50` | `11 / 50` | Single-block threshold; multi-hit mitigates |
+| CPU Latency (4 threads, Apple Silicon) | `42.64 ms` | `42.80 ms` | Only runs on Stage-1 candidate blocks |
+
+*(Historical `v2.6` streaming/replay benchmarks — **not yet re-run on `v2.7`**: 46-trace streaming at `0.25/0.59/0.15` gave `Hard 18/26`, `Sev 17/20`, `Ext 16/17`, `ExtMiss = 5.9%`, `NormFP 4`, `TrueFP 0/20 (0.0%)`, `Saved 67.8%`; `N=79` live budget-hit replay below was also measured on `v2.6`.)*
 
 ### Real-World Utility & Honest Limitations
-- **What it reliably does**: Cuts wasted tokens and latency on runaway thinking loops. In a partial live Qwen4 budget-hit replay benchmark (`N = 79` items that previously hit the `28,672`-token thinking budget), requests where `sophia-gate` triggered (`n = 40`) had a median token change of **`-10,141`** (vs **`-152`** for non-triggered, `n = 39`), were significantly more likely to finish shorter (`<-1K` tokens: **`70.0%` vs `43.6%`**, Fisher `p = 0.024`), and were much less likely to hit the budget ceiling again (**`27.5%` vs `56.4%`**, `p = 0.012`).
+- **What it reliably does**: Cuts wasted tokens and latency on runaway thinking loops. In a partial live Qwen4 budget-hit replay benchmark on **`v2.6`** (`N = 79` items that previously hit the `28,672`-token thinking budget), requests where `sophia-gate` triggered (`n = 40`) had a median token change of **`-10,141`** (vs **`-152`** for non-triggered, `n = 39`), were significantly more likely to finish shorter (`<-1K` tokens: **`70.0%` vs `43.6%`**, Fisher `p = 0.024`), and were much less likely to hit the budget ceiling again (**`27.5%` vs `56.4%`**, `p = 0.012`).
 - **Known limitations & failure modes**:
   - **Not a magic accuracy booster**: On problems where the model lacks the knowledge to reach the right answer, breaking a loop saves compute and wait time rather than improving correctness.
-  - **No large-scale accuracy claim yet**: The live replay above covers `N = 79` budget-hit items, and the frozen `local_qwen4` test slice contains only `n = 18` pairs (`3` positives), so treat single-slice AUC numbers as directional rather than statistically tight.
-  - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`2` hits for Soft Pivot, `3` hits for Hard Escape) mitigates this, but `Ord50 > 0.25` still flags `11 / 50` ordinary traces at the single-block level.
+  - **No large-scale `v2.7` live benchmark yet**: The live replay above covers `N = 79` budget-hit items on `v2.6`, and `v2.7`'s real-world coding/agent gains still need to be confirmed by a fresh live benchmark.
+  - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`3` hits within `30` blocks for Hard Escape) mitigates this, but `Ord50 > 0.25` still flags `12 / 50` ordinary traces at the single-block level.
   - **INT8 quantization drift**: Dynamic INT8 quantization shifts borderline probabilities near `p ≈ 0.5` relative to PyTorch FP32 (and minor rounding differences can appear across ONNX Runtime versions), though extreme scores remain tightly aligned.
   - **Not tested outside reasoning-token streaming**: If an upstream model suppresses or omits raw thinking tokens, or does not support `/v1/completions` continuation, Stage 2 / Soft Pivot / Hard Escape cannot operate.
-  - **No GPQA/HealthBench data included**: All GPQA-Diamond and HealthBench traces were strictly excluded to prevent benchmark contamination. The sanitized base training splits (`data/splits_v25_public.json`, ~4.2 MB) are included so external users can fine-tune stably with only 100–200 of their own pairs.
+  - **No GPQA/HealthBench/LCB raw data included**: All GPQA-Diamond, HealthBench, and newly collected coding benchmark traces are excluded from the repository to prevent benchmark contamination. The sanitized base training splits (`data/splits_v25_public.json`, ~4.2 MB) are included so external users can fine-tune stably with `200` of their own pairs.
 
-> **Disclaimer (Coding & Agentic Tasks):** The bundled `v2.6` verifier was primarily trained on math, science, and general reasoning traces, plus a smaller subset of single-turn algorithmic coding (`342` pairs from `Bespoke-Stratos`) and sanitized local Qwen4 dev/tool traces (`159` train pairs). Performance on general coding benchmarks and real-world multi-turn coding agents (where legitimate iterative debugging can look like repetition, and where tool-call loops happen across turns rather than inside a single `<think>` block) is currently unvalidated and **may be disappointing**. Use it only as a lightweight helper to curb runaway single-turn thinking loops, not as a general-purpose agent loop guard.
+> **Disclaimer (Coding & Agentic Tasks):** Although `v2.7` adds `293` blind-labeled coding hard pairs (on top of `342` `Bespoke-Stratos` pairs and `159` sanitized local Qwen4 dev/tool pairs), real-world performance on general coding benchmarks and multi-turn coding agents (where legitimate iterative debugging can look like repetition, and where tool-call loops happen across turns rather than inside a single `<think>` block) has **not yet been validated in a fresh live benchmark** and **may still be disappointing**. Use it only as a lightweight helper to curb runaway single-turn thinking loops, not as a general-purpose agent loop guard.
 
 ---
 
@@ -131,20 +142,23 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 | `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`) | `0.59` | Single-block `P(LOOP)` threshold for immediate Soft Pivot. |
 | `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
 | `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape. Raise to `4+` to be more conservative. |
+| `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `30` | Sliding block window for cumulative hits (`0` = unbounded). Drops stale hits across long traces. |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
+
+*(Code-drafting blocks containing fences or ≥3 code lines are exempt from Stage-2 loop hits unless lexical Jaccard similarity is `>= 0.85`, avoiding false alarms when iterating on code drafts.)*
 
 #### SafetyNet & Early Exit
 | Flag (`ENV`) | Default | Effect |
 |---|---:|---|
 | `--safetynet-revisit` (`SOPHIA_SAFETYNET_REVISIT`) | `10` | Revisit count within the window that forces Hard Escape (with min prob). |
-| `--safetynet-min-prob` (`SOPHIA_SAFETYNET_MIN_PROB`) | `0.15` | Minimum `P(LOOP)` required alongside `--safetynet-revisit`. |
-| `--safetynet-streak` (`SOPHIA_SAFETYNET_STREAK`) | `4` | Consecutive blocks `>= --sim-threshold` (`0.85`) that force Hard Escape. |
-| `--answer-convergence-trigger` (`SOPHIA_ANSWER_CONVERGENCE_TRIGGER`) | `3` | Consecutive identical candidate answers before early exit (`0` disables). |
+| `--safetynet-min-prob` (`SOPHIA_SAFETYNET_MIN_PROB`) | `0.15` | Minimum `P(LOOP)` required alongside `--safetynet-revisit` and `--safetynet-streak`. |
+| `--safetynet-streak` (`SOPHIA_SAFETYNET_STREAK`) | `4` | Consecutive blocks `>= --sim-threshold` (`0.85`) that force Hard Escape (also requires `P(LOOP) >= --safetynet-min-prob`). |
+| `--answer-convergence-trigger` (`SOPHIA_ANSWER_CONVERGENCE_TRIGGER`) | `3` | Consecutive identical explicit final answers (`\boxed{...}`, `final answer is ...`) within 15 blocks before early exit (`0` disables). |
 
 #### Intervention & Budget
 | Flag (`ENV`) | Default | Effect |
 |---|---:|---|
-| `--max-pivots` (`SOPHIA_MAX_PIVOTS`) | `1` | Soft Pivots allowed before Hard Escape (`0` jumps straight to Hard Escape). |
+| `--max-pivots` (`SOPHIA_MAX_PIVOTS`) | `0` | Soft Pivots allowed before Hard Escape (`0` jumps straight to Hard Escape — recommended default for Splash, whose `/v1/completions` strips `</think>` special tokens; set `1` only on upstreams that preserve `</think>`). |
 | `--pivot-presence-penalty` (`SOPHIA_PIVOT_PRESENCE_PENALTY`) | `0.25` | `presence_penalty` floor applied during Soft Pivot continuation. |
 | `--pivot-text` / `--escape-text` | English default | Custom Soft Pivot / Hard Escape prompt text (e.g., localize for non-English models). |
 | `--no-dynamic-budget` (`SOPHIA_DYNAMIC_BUDGET=false`) | auto-inject `true` | Disable automatic `thinking_token_budget` injection on OpenAI requests that omit it. |
@@ -152,7 +166,7 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 #### Quick Presets
 ```bash
 # Conservative (minimize interruptions on hard math/coding)
---verifier-hit-threshold 0.35 --verifier-hard-hits 4 --safetynet-revisit 12 --answer-convergence-trigger 0
+--verifier-hit-threshold 0.35 --verifier-hard-hits 4 --verifier-hit-window 25 --safetynet-revisit 12 --answer-convergence-trigger 0
 
 # Aggressive (prioritize token and latency savings)
 --verifier-hit-threshold 0.20 --verifier-hard-hits 2 --max-pivots 0
@@ -195,15 +209,15 @@ The repository includes a sanitized public base dataset at [`data/splits_v25_pub
 - **`val`: `174` / `test`: `168` / `ord50`: `50`** (frozen hold-out splits).
 - **GPQA-Diamond and HealthBench traces are strictly excluded** to respect benchmark anti-contamination guidelines.
 
-Because `scripts/retrain_v25.py` automatically falls back to `data/splits_v25_public.json`, external users only need **100–200** of their own labeled pairs (no huge zero-base dataset required):
-- **Default mode (recommended, uses `data/splits_v25_public.json`)**: on the first run (no local PyTorch checkpoint yet), it trains `4` epochs from the public Hugging Face base (`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`, cleanly re-initialized binary head) on `2,063 + your_pairs × 2` (`ONNX Test AUC >= 0.78`, `CPU4T med <= 65 ms`), saves the PyTorch checkpoint, and deploys `model.onnx`. Subsequent runs automatically switch to fast `2`-epoch incremental updates with a regression guard.
+Because `scripts/retrain_v25.py` automatically falls back to `data/splits_v25_public.json`, external users only need **`200`** of their own labeled pairs (default `--threshold 200`; no huge zero-base dataset required):
+- **Default mode (recommended, uses `data/splits_v25_public.json`)**: on the first run (no local PyTorch checkpoint yet), it trains `4` epochs from the public Hugging Face base (`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`, cleanly re-initialized binary head) on `2,063 + your_pairs × 2` (`ONNX Test AUC >= 0.78`, `CPU4T med <= 65 ms`), saves the PyTorch checkpoint, and deploys `model.onnx`. Subsequent runs automatically switch to fast `2`-epoch incremental updates with a regression guard (default cadence: every `200` new pairs).
 - **Optional `--standalone` mode** (no bundled base data): requires minimum **`300`** labeled pairs (`>= 60` per class, **`500–1,000` recommended** for stable generalization) and freezes its own `standalone_splits.json`.
 
 ```bash
-# Check how many new candidate pairs have been collected
+# Check how many new candidate pairs have been collected (default threshold: 200)
 python3 scripts/retrain_v25.py --status
 
-# Recommended: fine-tune on bundled public base + your 100-200 new pairs
+# Recommended: fine-tune on bundled public base + your 200 new pairs
 python3 scripts/retrain_v25.py --deploy-dir ./models/deberta-v3-loop-v25
 
 # Optional: pure-scratch training using only your own pairs (>=300 pairs, >=60 per class)
@@ -231,7 +245,7 @@ and retrain sophia-gate-qwen4's loop verifier:
 3. Save the labeled records to ~/.cache/sophia-gate/sophia_hard_pairs_labeled.jsonl
    preserving all original fields plus "label".
 4. Check sample count before training:
-   - Default (uses bundled data/splits_v25_public.json): run once 100-200 new pairs are collected.
+   - Default (uses bundled data/splits_v25_public.json): run once 200 new pairs are collected.
    - Only if using --standalone without bundled data: require >= 300 pairs (>= 60 per class; 500-1,000 recommended).
 5. Install scripts/requirements-retrain.txt if missing, then run:
    python3 scripts/retrain_v25.py --label-mode import --deploy-dir ./models/deberta-v3-loop-v25

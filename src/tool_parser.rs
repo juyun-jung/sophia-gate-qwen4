@@ -1,10 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 const TOOL_OPEN: &str = "<tool_call>";
 const TOOL_CLOSE: &str = "</tool_call>";
+const BARE_FN_OPEN: &str = "<function=";
+const BARE_FN_CLOSE: &str = "</function>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ToolBlockMode {
+    #[default]
+    None,
+    Wrapped,      // <tool_call>...</tool_call>
+    BareFunction, // <function=KNOWN_NAME>...</function> (Splash stripped <tool_call>)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedEvent {
@@ -22,8 +32,9 @@ pub enum ParsedEvent {
 #[derive(Debug, Default)]
 pub struct ToolCallStreamParser {
     buf: String,
-    in_tool: bool,
+    mode: ToolBlockMode,
     param_types: HashMap<(String, String), String>,
+    known_tools: HashSet<String>,
 }
 
 impl ToolCallStreamParser {
@@ -37,6 +48,7 @@ impl ToolCallStreamParser {
     /// (`name` + `input_schema.properties`) tool schemas.
     pub fn with_tools(tools: Option<&Value>) -> Self {
         let mut param_types = HashMap::new();
+        let mut known_tools = HashSet::new();
         if let Some(arr) = tools.and_then(|v| v.as_array()) {
             for t in arr {
                 let (name, props) = if let Some(fn_obj) = t.get("function") {
@@ -50,10 +62,15 @@ impl ToolCallStreamParser {
                         t.pointer("/input_schema/properties").and_then(|v| v.as_object()),
                     )
                 };
-                if let (Some(tool_name), Some(props_map)) = (name, props) {
-                    for (k, schema) in props_map {
-                        if let Some(ty) = extract_schema_type(schema) {
-                            param_types.insert((tool_name.to_string(), k.clone()), ty);
+                if let Some(tool_name) = name {
+                    if !tool_name.is_empty() {
+                        known_tools.insert(tool_name.to_string());
+                    }
+                    if let Some(props_map) = props {
+                        for (k, schema) in props_map {
+                            if let Some(ty) = extract_schema_type(schema) {
+                                param_types.insert((tool_name.to_string(), k.clone()), ty);
+                            }
                         }
                     }
                 }
@@ -61,8 +78,9 @@ impl ToolCallStreamParser {
         }
         Self {
             buf: String::new(),
-            in_tool: false,
+            mode: ToolBlockMode::None,
             param_types,
+            known_tools,
         }
     }
 
@@ -71,38 +89,112 @@ impl ToolCallStreamParser {
         self.buf.push_str(chunk);
 
         loop {
-            if !self.in_tool {
-                if let Some(pos) = self.buf.find(TOOL_OPEN) {
-                    if pos > 0 {
-                        events.push(ParsedEvent::Content(self.buf[..pos].to_string()));
+            match self.mode {
+                ToolBlockMode::None => {
+                    let wrapped_pos = self.buf.find(TOOL_OPEN);
+                    let bare_pos = if self.known_tools.is_empty() {
+                        None
+                    } else {
+                        self.buf.find(BARE_FN_OPEN)
+                    };
+
+                    let next = match (wrapped_pos, bare_pos) {
+                        (Some(w), Some(b)) if w <= b => Some((ToolBlockMode::Wrapped, w)),
+                        (Some(_), Some(b)) => Some((ToolBlockMode::BareFunction, b)),
+                        (Some(w), None) => Some((ToolBlockMode::Wrapped, w)),
+                        (None, Some(b)) => Some((ToolBlockMode::BareFunction, b)),
+                        (None, None) => None,
+                    };
+
+                    match next {
+                        Some((ToolBlockMode::Wrapped, pos)) => {
+                            if pos > 0 {
+                                events.push(ParsedEvent::Content(self.buf[..pos].to_string()));
+                            }
+                            self.buf.drain(..pos + TOOL_OPEN.len());
+                            self.mode = ToolBlockMode::Wrapped;
+                        }
+                        Some((ToolBlockMode::BareFunction, pos)) => {
+                            let after = &self.buf[pos + BARE_FN_OPEN.len()..];
+                            if let Some(gt) = after.find('>') {
+                                let cand = after[..gt].trim();
+                                if self.known_tools.contains(cand) {
+                                    if pos > 0 {
+                                        events.push(ParsedEvent::Content(self.buf[..pos].to_string()));
+                                    }
+                                    self.buf.drain(..pos);
+                                    self.mode = ToolBlockMode::BareFunction;
+                                } else {
+                                    events.push(ParsedEvent::Content(
+                                        self.buf[..pos + BARE_FN_OPEN.len()].to_string(),
+                                    ));
+                                    self.buf.drain(..pos + BARE_FN_OPEN.len());
+                                }
+                            } else if after.len() <= 128
+                                && after.chars().all(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+                                })
+                            {
+                                if pos > 0 {
+                                    events.push(ParsedEvent::Content(self.buf[..pos].to_string()));
+                                    self.buf.drain(..pos);
+                                }
+                                break;
+                            } else {
+                                events.push(ParsedEvent::Content(
+                                    self.buf[..pos + BARE_FN_OPEN.len()].to_string(),
+                                ));
+                                self.buf.drain(..pos + BARE_FN_OPEN.len());
+                            }
+                        }
+                        _ => {
+                            // Hold back any trailing prefix that could start "<tool_call>" or "<function="
+                            let mut keep = longest_suffix_prefix_match(&self.buf, TOOL_OPEN);
+                            if !self.known_tools.is_empty() {
+                                keep = keep.max(longest_suffix_prefix_match(&self.buf, BARE_FN_OPEN));
+                            }
+                            let emit_len = self.buf.len() - keep;
+                            if emit_len > 0 {
+                                let safe = self.buf[..emit_len].to_string();
+                                self.buf.drain(..emit_len);
+                                events.push(ParsedEvent::Content(safe));
+                            }
+                            break;
+                        }
                     }
-                    self.buf.drain(..pos + TOOL_OPEN.len());
-                    self.in_tool = true;
-                } else {
-                    // Hold back any trailing prefix that could be the start of "<tool_call>"
-                    let keep = longest_suffix_prefix_match(&self.buf, TOOL_OPEN);
-                    let emit_len = self.buf.len() - keep;
-                    if emit_len > 0 {
-                        let safe = self.buf[..emit_len].to_string();
-                        self.buf.drain(..emit_len);
-                        events.push(ParsedEvent::Content(safe));
+                }
+                ToolBlockMode::Wrapped => {
+                    if let Some(pos) = self.buf.find(TOOL_CLOSE) {
+                        let raw = self.buf[..pos].to_string();
+                        self.buf.drain(..pos + TOOL_CLOSE.len());
+                        self.mode = ToolBlockMode::None;
+                        if let Some(call) = parse_tool_call_body(&raw, &self.param_types) {
+                            events.push(call);
+                        } else {
+                            // Fallback: don't silently drop malformed tool calls
+                            events.push(ParsedEvent::Content(format!(
+                                "{TOOL_OPEN}{raw}{TOOL_CLOSE}"
+                            )));
+                        }
+                    } else {
+                        break;
                     }
-                    break;
                 }
-            } else if let Some(pos) = self.buf.find(TOOL_CLOSE) {
-                let raw = self.buf[..pos].to_string();
-                self.buf.drain(..pos + TOOL_CLOSE.len());
-                self.in_tool = false;
-                if let Some(call) = parse_tool_call_body(&raw, &self.param_types) {
-                    events.push(call);
-                } else {
-                    // Fallback: don't silently drop malformed tool calls
-                    events.push(ParsedEvent::Content(format!(
-                        "{TOOL_OPEN}{raw}{TOOL_CLOSE}"
-                    )));
+                ToolBlockMode::BareFunction => {
+                    if let Some(pos) = self.buf.find(BARE_FN_CLOSE) {
+                        let end = pos + BARE_FN_CLOSE.len();
+                        let raw = self.buf[..end].to_string();
+                        self.buf.drain(..end);
+                        self.mode = ToolBlockMode::None;
+                        if let Some(call) = parse_tool_call_body(&raw, &self.param_types) {
+                            events.push(call);
+                        } else {
+                            events.push(ParsedEvent::Content(raw));
+                        }
+                    } else {
+                        break;
+                    }
                 }
-            } else {
-                break;
             }
         }
 
@@ -113,12 +205,15 @@ impl ToolCallStreamParser {
         let mut events = Vec::new();
         if !self.buf.is_empty() {
             let rem = std::mem::take(&mut self.buf);
-            if self.in_tool {
-                events.push(ParsedEvent::Content(format!("{TOOL_OPEN}{rem}")));
-                self.in_tool = false;
-            } else {
-                events.push(ParsedEvent::Content(rem));
+            match self.mode {
+                ToolBlockMode::Wrapped => {
+                    events.push(ParsedEvent::Content(format!("{TOOL_OPEN}{rem}")));
+                }
+                ToolBlockMode::BareFunction | ToolBlockMode::None => {
+                    events.push(ParsedEvent::Content(rem));
+                }
             }
+            self.mode = ToolBlockMode::None;
         }
         events
     }
@@ -354,5 +449,118 @@ mod tests {
             }
             _ => panic!("expected tool call"),
         }
+    }
+
+    #[test]
+    fn parses_bare_qwen_function_across_split_chunks_when_declared() {
+        let tools = serde_json::json!([
+            {
+                "name": "Edit",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "Bash",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }
+        ]);
+        let mut parser = ToolCallStreamParser::with_tools(Some(&tools));
+        let parts = [
+            "Applying edit now:\n<fun",
+            "ction=Ed",
+            "it>\n<parameter=file_path>\n/tmp/a.sh\n</parameter>\n",
+            "<parameter=replace_all>\ntrue\n</parameter>\n</fun",
+            "ction>\nDone.",
+        ];
+        let mut all = Vec::new();
+        for p in parts {
+            all.extend(parser.push(p));
+        }
+        all.extend(parser.flush());
+
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ev in all {
+            match ev {
+                ParsedEvent::Content(s) => content.push_str(&s),
+                ParsedEvent::ToolCall {
+                    name,
+                    arguments_json,
+                    ..
+                } => calls.push((name, arguments_json)),
+            }
+        }
+        assert_eq!(content, "Applying edit now:\n\nDone.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "Edit");
+        let v: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(v["file_path"], "/tmp/a.sh");
+        assert_eq!(v["replace_all"], true);
+    }
+
+    #[test]
+    fn ignores_undeclared_bare_function_tags_as_plain_content() {
+        let tools = serde_json::json!([{
+            "name": "Bash",
+            "input_schema": {
+                "type": "object",
+                "properties": { "command": { "type": "string" } }
+            }
+        }]);
+        let mut parser = ToolCallStreamParser::with_tools(Some(&tools));
+        let raw = "Example: <function=not_a_tool><parameter=x>1</parameter></function> ok";
+        let mut all = parser.push(raw);
+        all.extend(parser.flush());
+
+        assert!(all.iter().all(|e| matches!(e, ParsedEvent::Content(_))));
+        let joined: String = all
+            .into_iter()
+            .filter_map(|e| match e {
+                ParsedEvent::Content(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, raw);
+    }
+
+    #[test]
+    fn wrapped_tool_call_with_known_tools_does_not_double_parse() {
+        let tools = serde_json::json!([{
+            "name": "Edit",
+            "input_schema": {
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } }
+            }
+        }]);
+        let mut parser = ToolCallStreamParser::with_tools(Some(&tools));
+        let raw = "Before <tool_call>\n<function=Edit>\n<parameter=file_path>\n/tmp/b.rs\n</parameter>\n</function>\n</tool_call> After";
+        let mut all = parser.push(raw);
+        all.extend(parser.flush());
+
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ev in all {
+            match ev {
+                ParsedEvent::Content(s) => content.push_str(&s),
+                ParsedEvent::ToolCall {
+                    name,
+                    arguments_json,
+                    ..
+                } => calls.push((name, arguments_json)),
+            }
+        }
+        assert_eq!(content, "Before  After");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "Edit");
+        let v: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(v["file_path"], "/tmp/b.rs");
     }
 }

@@ -1660,6 +1660,7 @@ mod tests {
             verifier_hit_threshold: 0.25,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
+            verifier_hit_window: 30,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,

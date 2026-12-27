@@ -110,6 +110,7 @@ pub struct GateOptions {
     pub verifier_hit_threshold: f32,
     pub verifier_soft_hits: usize,
     pub verifier_hard_hits: usize,
+    pub verifier_hit_window: usize,
     pub safetynet_revisit: usize,
     pub safetynet_min_prob: f32,
     pub safetynet_streak: usize,
@@ -132,6 +133,7 @@ impl GateOptions {
             verifier_hit_threshold: cfg.verifier_hit_threshold,
             verifier_soft_hits: cfg.verifier_soft_hits,
             verifier_hard_hits: cfg.verifier_hard_hits,
+            verifier_hit_window: cfg.verifier_hit_window,
             safetynet_revisit: cfg.safetynet_revisit,
             safetynet_min_prob: cfg.safetynet_min_prob,
             safetynet_streak: cfg.safetynet_streak,
@@ -149,13 +151,14 @@ impl Default for GateOptions {
             history_window: 25,
             max_block_chars: 500,
             answer_convergence_trigger: 3,
-            max_pivots: 1,
+            max_pivots: 0,
             stage1_sim_threshold: 0.82,
             stage1_revisit_min: 2,
             verifier_soft_threshold: 0.59,
             verifier_hit_threshold: 0.25,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
+            verifier_hit_window: 30,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -209,9 +212,11 @@ pub struct TwoStageGate {
 
     pub same_state_streak: usize,
     pub verifier_hits: usize,
+    verifier_hit_indices: VecDeque<usize>,
     pub similarities: Vec<f32>,
 
     last_answer: Option<String>,
+    last_answer_block: Option<usize>,
     pub answer_streak: usize,
 
     pub pivots_used: usize,
@@ -246,8 +251,10 @@ impl TwoStageGate {
             recent_hit82: VecDeque::new(),
             same_state_streak: 0,
             verifier_hits: 0,
+            verifier_hit_indices: VecDeque::new(),
             similarities: Vec::new(),
             last_answer: None,
+            last_answer_block: None,
             answer_streak: 0,
             pivots_used: 0,
             triggered: false,
@@ -482,15 +489,21 @@ impl TwoStageGate {
         let extracted_answer = extract_candidate_answer(&block);
 
         // Check answer convergence first (low false-positive early exit)
+        const ANSWER_CONVERGENCE_MAX_GAP: usize = 15;
         let mut converged_reason: Option<TriggerReason> = None;
         if self.opts.answer_convergence_trigger > 0 {
             if let Some(ref ans) = extracted_answer {
-                if self.last_answer.as_deref() == Some(ans.as_str()) {
+                let within_gap = self
+                    .last_answer_block
+                    .map(|prev| index.saturating_sub(prev) <= ANSWER_CONVERGENCE_MAX_GAP)
+                    .unwrap_or(false);
+                if self.last_answer.as_deref() == Some(ans.as_str()) && within_gap {
                     self.answer_streak += 1;
                 } else {
                     self.last_answer = Some(ans.clone());
                     self.answer_streak = 1;
                 }
+                self.last_answer_block = Some(index);
                 if self.answer_streak >= self.opts.answer_convergence_trigger {
                     converged_reason = Some(TriggerReason::AnswerConvergence {
                         answer: ans.clone(),
@@ -547,6 +560,18 @@ impl TwoStageGate {
         }
         let rev82_w25: usize = self.recent_hit82.iter().filter(|&&h| h).count();
 
+        // Expire stale cumulative verifier hits outside the sliding block window
+        if self.opts.verifier_hit_window > 0 {
+            while let Some(&front) = self.verifier_hit_indices.front() {
+                if index.saturating_sub(front) > self.opts.verifier_hit_window {
+                    self.verifier_hit_indices.pop_front();
+                } else {
+                    break;
+                }
+            }
+            self.verifier_hits = self.verifier_hit_indices.len();
+        }
+
         // Optional Stage-2 ONNX DeBERTa verifier (OptB-3Hit + SafetyNet)
         let mut verifier_prob: Option<f32> = None;
         let mut verifier_decision: Option<GateDecision> = None;
@@ -586,13 +611,19 @@ impl TwoStageGate {
                 match v.score_loop(&inp) {
                     Ok(p_loop) => {
                         verifier_prob = Some(p_loop);
-                        if p_loop >= self.opts.verifier_hit_threshold {
-                            self.verifier_hits += 1;
+                        let code_draft_exempt = is_code_block(&block) && jac < 0.85;
+                        if !code_draft_exempt && p_loop >= self.opts.verifier_hit_threshold {
+                            self.verifier_hit_indices.push_back(index);
+                            self.verifier_hits = self.verifier_hit_indices.len();
                         }
-                        let is_hard_hits = self.verifier_hits >= self.opts.verifier_hard_hits;
-                        let is_hard_revisit = rev82_w25 >= self.opts.safetynet_revisit
+                        let is_hard_hits =
+                            !code_draft_exempt && self.verifier_hits >= self.opts.verifier_hard_hits;
+                        let is_hard_revisit = !code_draft_exempt
+                            && rev82_w25 >= self.opts.safetynet_revisit
                             && p_loop >= self.opts.safetynet_min_prob;
-                        let is_hard_streak = self.same_state_streak >= self.opts.safetynet_streak;
+                        let is_hard_streak = !code_draft_exempt
+                            && self.same_state_streak >= self.opts.safetynet_streak
+                            && p_loop >= self.opts.safetynet_min_prob;
                         let mut action_taken = "continue";
                         if is_hard_hits || is_hard_revisit || is_hard_streak {
                             action_taken = if is_hard_hits {
@@ -614,7 +645,8 @@ impl TwoStageGate {
                                 reason,
                                 trigger_char_offset,
                             });
-                        } else if self.pivots_used < self.opts.max_pivots
+                        } else if !code_draft_exempt
+                            && self.pivots_used < self.opts.max_pivots
                             && (p_loop >= self.opts.verifier_soft_threshold
                                 || self.verifier_hits >= self.opts.verifier_soft_hits)
                         {
@@ -742,6 +774,49 @@ impl TwoStageGate {
 
         GateDecision::Continue
     }
+}
+
+/// Return true when a block appears to be code drafting or refactoring
+/// (contains a fenced code block or at least 3 indented / code-statement lines).
+pub fn is_code_block(text: &str) -> bool {
+    if text.contains("```") {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "def ",
+        "class ",
+        "import ",
+        "from ",
+        "for ",
+        "while ",
+        "if ",
+        "elif ",
+        "else:",
+        "return ",
+        "try:",
+        "except",
+        "fn ",
+        "let ",
+        "pub ",
+        "const ",
+        "function ",
+        "struct ",
+        "impl ",
+        "match ",
+    ];
+    let mut code_lines = 0usize;
+    for line in text.lines() {
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        let trimmed = line.trim_start();
+        let kw = PREFIXES.iter().any(|p| trimmed.starts_with(p));
+        if indented || kw {
+            code_lines += 1;
+            if code_lines >= 3 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Exempt short tool/action transition lines (matching Python `is_short_action`).
@@ -937,17 +1012,14 @@ pub fn extract_candidate_answer(block: &str) -> Option<String> {
         }
     }
 
-    // 2. Explicit English / Korean answer phrases
+    // 2. Explicit English / Korean final-answer phrases
     let lower = block.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "the final answer is ",
         "final answer is ",
         "final answer:",
-        "the answer is ",
-        "answer is ",
         "최종 답은 ",
         "정답은 ",
-        "답은 ",
     ];
 
     let mut best: Option<(usize, String)> = None;
@@ -1338,7 +1410,34 @@ mod tests {
     #[test]
     fn verifier_safetynet_fires_on_high_revisit_and_streak4() {
         let embedder = HeuristicEmbedder::new();
-        let verifier = SeqVerifier::new(vec![0.10, 0.10, 0.10, 0.10]);
+        // Low prob (< safetynet_min_prob=0.15) must NOT trigger streak4 safetynet
+        let verifier_low = SeqVerifier::new(vec![0.10; 10]);
+        let mut gate_low = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.80,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 1,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            safetynet_streak: 4,
+            safetynet_min_prob: 0.15,
+            ..GateOptions::default()
+        });
+        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
+        let mut low_hard = None;
+        for _ in 0..7 {
+            let d = gate_low.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier_low));
+            if matches!(d, GateDecision::HardEscape { .. }) {
+                low_hard = Some(d);
+                break;
+            }
+        }
+        assert!(low_hard.is_none(), "low verifier prob must block streak4 safetynet, got {low_hard:?}");
+
+        // Prob >= safetynet_min_prob (0.18 >= 0.15) SHOULD trigger streak4 safetynet
+        let verifier = SeqVerifier::new(vec![0.18; 10]);
         let mut gate = TwoStageGate::new(GateOptions {
             sim_threshold: 0.80,
             min_block_chars: 60,
@@ -1349,9 +1448,9 @@ mod tests {
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
             safetynet_streak: 4,
+            safetynet_min_prob: 0.15,
             ..GateOptions::default()
         });
-        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
         let mut got_hard = None;
         for _ in 0..7 {
             let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
@@ -1392,6 +1491,167 @@ mod tests {
             hard_rev,
             Some(GateDecision::HardEscape { reason: TriggerReason::VerifierLoop { safety_net: true, .. }, .. })
         ));
+    }
+
+    #[test]
+    fn windowed_verifier_hits_expire_across_long_traces() {
+        let embedder = HeuristicEmbedder::new();
+        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
+        let fillers = [
+            "Wait, analyzing graph connectivity via BFS components and checking isolated vertices independently.\n",
+            "Actually, deriving dynamic programming transition equations over prefix sums modulo prime constants carefully.\n",
+            "Hmm, tracing matrix multiplication dimensions and verifying boundary indices along rows and columns.\n",
+            "Wait, evaluating binary search monotonic predicate on edge weights for minimum spanning tree constraints.\n",
+            "Actually, inspecting heap eviction order and memory footprint estimates under worst case input bounds.\n",
+            "Hmm, checking hash map collision behavior and integer overflow risks for large coordinate values.\n",
+            "Wait, verifying topological sort indegree updates when removing leaf nodes from the functional graph.\n",
+            "Actually, computing inclusion exclusion counts over prime factorizations with sieve precomputation tables.\n",
+        ];
+
+        // Spread 3 high-prob hits with >5 filler blocks between hits under window=5
+        let verifier = SeqVerifier::new(vec![0.40, 0.40, 0.40]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            verifier_soft_threshold: 0.59,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            verifier_hit_window: 5,
+            ..GateOptions::default()
+        });
+        assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Actually, {base}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        for f in &fillers {
+            assert_eq!(gate.push_reasoning_with_verifier(f, &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Hmm, {base}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        for f in &fillers {
+            assert_eq!(gate.push_reasoning_with_verifier(f, &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier("Hmm, end.", &embedder, Some(&verifier)), GateDecision::Continue);
+        assert!(!gate.triggered, "spread-out hits beyond verifier_hit_window must not trigger HardEscape");
+
+        // Now verify 3 hits within window=5 DO trigger HardEscape
+        let verifier_dense = SeqVerifier::new(vec![0.40, 0.40, 0.40]);
+        let mut gate_dense = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            verifier_soft_threshold: 0.59,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            verifier_hit_window: 5,
+            ..GateOptions::default()
+        });
+        assert_eq!(gate_dense.push_reasoning_with_verifier(base, &embedder, Some(&verifier_dense)), GateDecision::Continue);
+        assert_eq!(gate_dense.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier_dense)), GateDecision::Continue);
+        assert_eq!(gate_dense.push_reasoning_with_verifier(&format!("Actually, {base}"), &embedder, Some(&verifier_dense)), GateDecision::Continue);
+        assert_eq!(gate_dense.push_reasoning_with_verifier(&format!("Hmm, {base}"), &embedder, Some(&verifier_dense)), GateDecision::Continue);
+        assert_eq!(gate_dense.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier_dense)), GateDecision::Continue);
+        assert!(matches!(
+            gate_dense.push_reasoning_with_verifier("Hmm, end.", &embedder, Some(&verifier_dense)),
+            GateDecision::HardEscape { reason: TriggerReason::VerifierLoop { hits: 3, safety_net: false, .. }, .. }
+        ));
+    }
+
+    #[test]
+    fn answer_convergence_ignores_sample_answers_and_expires_over_gap() {
+        assert_eq!(extract_candidate_answer("But actual answer is 4! Why?"), None);
+        assert_eq!(extract_candidate_answer("But the expected answer is 2."), None);
+        assert_eq!(extract_candidate_answer("답은 3인 것 같은데 다시 보자."), None);
+        assert_eq!(extract_candidate_answer("So the final answer is 42.").as_deref(), Some("42"));
+
+        let embedder = HeuristicEmbedder::new();
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            streak_trigger: 99,
+            min_block_chars: 15,
+            history_window: 5,
+            max_block_chars: 500,
+            answer_convergence_trigger: 3,
+            max_pivots: 0,
+            ..GateOptions::default()
+        });
+        assert_eq!(gate.push_reasoning("First derivation gives \\boxed{42} here.\n", &embedder), GateDecision::Continue);
+        for i in 0..17 {
+            let filler = format!("Wait, checking intermediate step number {i} for completely separate edge case.\n");
+            assert_eq!(gate.push_reasoning(&filler, &embedder), GateDecision::Continue);
+        }
+        assert_eq!(gate.push_reasoning("Actually, second derivation gives \\boxed{42}.\n", &embedder), GateDecision::Continue);
+        assert_eq!(gate.answer_streak, 1, "streak must reset after >15 block gap");
+        assert_eq!(gate.push_reasoning("Hmm, third derivation gives \\boxed{42}.\n", &embedder), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning("Wait, finalizing.", &embedder), GateDecision::Continue);
+        assert!(!gate.triggered);
+    }
+
+    #[test]
+    fn code_block_guard_exempts_edits_but_catches_verbatim_repeats() {
+        let code_v1 = "```python\ndef solve(arr):\n    dp = [0] * len(arr)\n    for i, x in enumerate(arr):\n        dp[i] = x + 1\n    return dp[-1]\n```\n";
+        let code_v2 = "```python\ndef solve(arr):\n    best = 0\n    prefix = 1\n    for val in arr:\n        best = max(best, val * prefix)\n        prefix += 2\n    return best\n```\n";
+        let code_v3 = "```python\ndef solve(nums):\n    memo = {}\n    total = 0\n    while total < len(nums):\n        memo[total] = nums[total] ^ 7\n        total += 1\n    return sum(memo.values())\n```\n";
+        assert!(is_code_block(code_v1));
+        assert!(token_jaccard(code_v1, code_v2) < 0.85);
+        assert!(token_jaccard(code_v2, code_v3) < 0.85);
+
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.95; 10]);
+        let mut gate_edit = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 40,
+            history_window: 25,
+            max_block_chars: 600,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.10, // force Stage-2 calls so we test code_draft_exempt directly
+            stage1_revisit_min: 1,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            ..GateOptions::default()
+        });
+        assert_eq!(gate_edit.push_reasoning_with_verifier(code_v1, &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate_edit.push_reasoning_with_verifier(&format!("Wait, {code_v2}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate_edit.push_reasoning_with_verifier(&format!("Actually, {code_v3}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate_edit.push_reasoning_with_verifier("Hmm, end.", &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate_edit.verifier_hits, 0, "edited code blocks (jaccard < 0.85) must not accumulate hits");
+        assert!(!gate_edit.triggered);
+
+        // Verbatim repeated code blocks (jaccard >= 0.85) SHOULD accumulate hits and trigger HardEscape
+        let verifier_rep = SeqVerifier::new(vec![0.95; 10]);
+        let mut gate_rep = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 40,
+            history_window: 25,
+            max_block_chars: 600,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            ..GateOptions::default()
+        });
+        let mut triggered = false;
+        for prefix in ["", "Wait, ", "Actually, ", "Hmm, ", "Wait, ", "Actually, "] {
+            let d = gate_rep.push_reasoning_with_verifier(&format!("{prefix}{code_v1}"), &embedder, Some(&verifier_rep));
+            if matches!(d, GateDecision::HardEscape { .. }) {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "verbatim repeated code blocks (jaccard >= 0.85) must trigger HardEscape");
     }
 
     #[test]

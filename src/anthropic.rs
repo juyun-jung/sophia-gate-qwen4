@@ -1253,6 +1253,7 @@ mod tests {
             verifier_hit_threshold: 0.25,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
+            verifier_hit_window: 30,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -1369,5 +1370,143 @@ mod tests {
 
         let mut none_display = json!({"thinking": {"type": "adaptive"}});
         assert!(!force_visible_thinking(&mut none_display));
+    }
+
+    async fn mock_completions_escape_bare_fn(axum::Json(body): axum::Json<Value>) -> Response {
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap();
+        assert!(prompt.contains("</think>\n"));
+        // Simulate Splash /v1/completions stripping <tool_call> and </tool_call> special tokens
+        let chunks = [
+            json!({"choices": [{"text": "Running check:\n<function=Bash>\n"}]}),
+            json!({"choices": [{"text": "<parameter=command>\necho ok\n</parameter>\n</function>\n"}]}),
+        ];
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str(&format!("data: {c}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(out))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_hard_escape_parses_bare_qwen_function() {
+        let mock_app = Router::new()
+            .route("/v1/messages", post(mock_anthropic_messages))
+            .route("/apply-template", post(mock_apply_template))
+            .route("/v1/completions", post(mock_completions_escape_bare_fn));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_gate_anthropic_bare_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let config = Config {
+            listen: "127.0.0.1:0".to_string(),
+            upstream: format!("http://{mock_addr}"),
+            embedder: EmbedderKind::Heuristic,
+            sim_threshold: 0.80,
+            streak_trigger: 2,
+            min_block_chars: 30,
+            history_window: 10,
+            verifier: false,
+            no_verifier: true,
+            verifier_model_dir: std::env::temp_dir(),
+            verifier_threads: 1,
+            stage1_sim_threshold: 0.82,
+            stage1_revisit_min: 2,
+            verifier_soft_threshold: 0.59,
+            verifier_hit_threshold: 0.25,
+            verifier_soft_hits: 2,
+            verifier_hard_hits: 3,
+            verifier_hit_window: 30,
+            safetynet_revisit: 10,
+            safetynet_min_prob: 0.15,
+            safetynet_streak: 4,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            pivot_text: "\n[PIVOT]\n".to_string(),
+            pivot_presence_penalty: 0.25,
+            dynamic_budget: true,
+            no_dynamic_budget: false,
+            escape_text: "I have already verified this step. Now I will finalize.\n</think>\n"
+                .to_string(),
+            escape_max_tokens: 1024,
+            log_path: log_path.clone(),
+            log_all: false,
+            log_uncertain: false,
+            hard_pairs_path: std::env::temp_dir().join("sophia_hard_pairs_bare_test.jsonl"),
+            cache_dir: std::env::temp_dir(),
+            live_log: std::env::temp_dir().join("sophia_live_bare_test.log"),
+            metrics_path: std::env::temp_dir().join("sophia_metrics_bare_test.jsonl"),
+        };
+
+        let state = AppState {
+            config: Arc::new(config),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let proxy_app = build_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/messages"))
+            .json(&json!({
+                "model": "local/test",
+                "stream": true,
+                "system": [
+                    {"type": "text", "text": "x-anthropic-billing-header: abc"},
+                    {"type": "text", "text": "You are Claude Code."}
+                ],
+                "messages": [{"role": "user", "content": "run echo"}],
+                "tools": [{
+                    "name": "Bash",
+                    "description": "run a shell command",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"}
+                        }
+                    }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_sse = resp.text().await.unwrap();
+
+        assert!(raw_sse.contains("sophia-gate: hard escape"));
+        assert!(raw_sse.contains("\"type\":\"text_delta\""));
+        assert!(raw_sse.contains("Running check:"));
+        assert!(raw_sse.contains("\"type\":\"tool_use\""));
+        assert!(raw_sse.contains("\"name\":\"Bash\""));
+        assert!(raw_sse.contains("\\\"command\\\":\\\"echo ok\\\""));
+        assert!(raw_sse.contains("\"stop_reason\":\"tool_use\""));
+        assert!(raw_sse.contains("event: message_stop"));
+
+        let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
+        let rec: Value = serde_json::from_str(log_content.trim()).unwrap();
+        assert_eq!(rec["triggered"], true);
+        assert_eq!(rec["escaped_tool_calls"][0]["name"], "Bash");
+        assert_eq!(rec["escaped_tool_calls"][0]["arguments"], "{\"command\":\"echo ok\"}");
+        let _ = tokio::fs::remove_file(&log_path).await;
     }
 }

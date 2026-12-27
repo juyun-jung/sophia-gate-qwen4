@@ -119,6 +119,10 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_VERIFIER_HARD_HITS", default_value_t = 3)]
     pub verifier_hard_hits: usize,
 
+    /// Sliding block window over which cumulative verifier hits are counted (0 = unbounded)
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 30)]
+    pub verifier_hit_window: usize,
+
     /// SafetyNet revisit count within history_window that forces Hard Escape (with min prob)
     #[arg(long, env = "SOPHIA_SAFETYNET_REVISIT", default_value_t = 10)]
     pub safetynet_revisit: usize,
@@ -139,8 +143,11 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_ANSWER_CONVERGENCE_TRIGGER", default_value_t = 3)]
     pub answer_convergence_trigger: usize,
 
-    /// Maximum Soft Pivot interventions before escalating to Hard Escape (0 disables Soft Pivot)
-    #[arg(long, env = "SOPHIA_MAX_PIVOTS", default_value_t = 1)]
+    /// Maximum Soft Pivot interventions before escalating to Hard Escape
+    /// (0 = jump straight to Hard Escape; recommended default for Splash whose
+    /// /v1/completions strips </think> special tokens. Set 1 only on upstreams
+    /// that preserve </think>.)
+    #[arg(long, env = "SOPHIA_MAX_PIVOTS", default_value_t = 0)]
     pub max_pivots: usize,
 
     /// Continuation text injected on Soft Pivot to redirect thinking without closing </think>

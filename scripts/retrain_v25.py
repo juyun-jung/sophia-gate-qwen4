@@ -3,10 +3,10 @@
 
 Usage:
   # Fast startup status check (called by l_gate.sh on every launch)
-  python3 retrain_v25.py --status --threshold 100
+  python3 retrain_v25.py --status --threshold 200
 
   # Interactive / automated incremental retraining
-  python3 retrain_v25.py --threshold 100 [--label-mode interactive|auto|import] [--dry-run]
+  python3 retrain_v25.py --threshold 200 [--label-mode interactive|auto|import] [--dry-run]
 """
 
 import argparse
@@ -686,7 +686,7 @@ def main():
     ap.add_argument("--live-labeled", default=DEFAULT_LIVE_LABELED)
     ap.add_argument("--import-path", default=DEFAULT_IMPORT_LABELED)
     ap.add_argument("--deploy-dir", default=DEFAULT_DEPLOY_DIR)
-    ap.add_argument("--threshold", type=int, default=100)
+    ap.add_argument("--threshold", type=int, default=200)
     ap.add_argument("--label-mode", choices=["interactive", "auto", "import"], default=None)
     ap.add_argument("--standalone", action="store_true", help="Train from public HF base using only your collected labeled pairs (no private base split needed); subsequent runs automatically switch to leak-free incremental fine-tuning")
     ap.add_argument("--standalone-splits", default=DEFAULT_STANDALONE_SPLITS, help="Frozen split file saved after the first --standalone run")
