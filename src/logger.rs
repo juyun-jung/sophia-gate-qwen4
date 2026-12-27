@@ -298,6 +298,45 @@ pub fn live_emit(tx: &Option<tokio::sync::mpsc::Sender<String>>, text: &str) {
     }
 }
 
+/// Atomic JSON snapshot of current thinking blocks & verifier hits
+/// consumed by Claude Code's 1s-refresh statusline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LiveStateSnapshot {
+    pub active: bool,
+    pub blocks: usize,
+    pub hits: usize,
+    pub threshold: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_prob: Option<f32>,
+    pub triggered: bool,
+    pub updated_at: u64,
+}
+
+pub async fn write_live_state_atomic(path: &Path, snapshot: &LiveStateSnapshot) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("failed to create live state dir {}", parent.display()))?;
+        }
+    }
+    let body = serde_json::to_vec(snapshot).context("failed to serialize live state snapshot")?;
+    let mut tmp = path.to_path_buf();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sophia_live_state.json");
+    tmp.set_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    tokio::fs::write(&tmp, &body)
+        .await
+        .with_context(|| format!("failed to write temp live state {}", tmp.display()))?;
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e).with_context(|| format!("failed to rename live state to {}", path.display()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +376,28 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let parsed: HardPairRecord = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(parsed, recs[0]);
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn live_state_atomic_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "sophia_live_state_test_{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let snap = LiveStateSnapshot {
+            active: true,
+            blocks: 18,
+            hits: 2,
+            threshold: 4,
+            last_prob: Some(0.63),
+            triggered: false,
+            updated_at: 1_700_000_000,
+        };
+        write_live_state_atomic(&path, &snap).await.unwrap();
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        let parsed: LiveStateSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed, snap);
         let _ = tokio::fs::remove_file(&path).await;
     }
 }

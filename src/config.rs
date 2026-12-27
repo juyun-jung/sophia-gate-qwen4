@@ -108,7 +108,7 @@ pub struct Config {
     pub verifier_soft_threshold: f32,
 
     /// Verifier P(LOOP) threshold counted as a cumulative hit
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_THRESHOLD", default_value_t = 0.25)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_THRESHOLD", default_value_t = 0.20)]
     pub verifier_hit_threshold: f32,
 
     /// Cumulative verifier hits required for Soft Pivot (if not already triggered by soft threshold)
@@ -120,7 +120,7 @@ pub struct Config {
     pub verifier_hard_hits: usize,
 
     /// Sliding block window over which cumulative verifier hits are counted (0 = unbounded)
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 30)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 10)]
     pub verifier_hit_window: usize,
 
     /// Minimum completed thought blocks required before loop/safetynet Hard Escape can fire (0 disables)
@@ -128,7 +128,7 @@ pub struct Config {
     pub min_blocks_before_hard: usize,
 
     /// Block index threshold below which verifier Hard Escape requires at least 4 hits (0 disables)
-    #[arg(long, env = "SOPHIA_EARLY_HARD_HITS_BLOCKS", default_value_t = 50)]
+    #[arg(long, env = "SOPHIA_EARLY_HARD_HITS_BLOCKS", default_value_t = 20)]
     pub early_hard_hits_blocks: usize,
 
     /// SafetyNet revisit count within history_window that forces Hard Escape (with min prob)
@@ -248,6 +248,14 @@ pub struct Config {
         default_value = "/tmp/sophia_live_thinking.log"
     )]
     pub live_log: PathBuf,
+
+    /// Atomic JSON snapshot of current thinking blocks & verifier hits for live statusline display
+    #[arg(
+        long,
+        env = "SOPHIA_LIVE_STATE",
+        default_value = "/tmp/sophia_live_state.json"
+    )]
+    pub live_state: PathBuf,
 
     /// JSONL sidecar recording DFLASH speculative-decode counters (draft_n / draft_n_accepted)
     /// per response — Claude Code's typed Usage struct drops these fields, so the

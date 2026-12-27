@@ -56,7 +56,7 @@ Evaluated on frozen hold-out splits (`v2.7`, `n = 174` val / `n = 168` test):
 - **Known limitations & failure modes**:
   - **Not a magic accuracy booster**: On problems where the model lacks the knowledge to reach the right answer, breaking a loop saves compute and wait time rather than improving correctness.
   - **No large-scale `v2.7` live benchmark yet**: The live replay above covers `N = 79` budget-hit items on `v2.6`, and `v2.7`'s real-world coding/agent gains still need to be confirmed by a fresh live benchmark.
-  - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`3` hits within `30` blocks for Hard Escape) mitigates this, but `Ord50 > 0.25` still flags `12 / 50` ordinary traces at the single-block level.
+  - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`3` hits within `10` blocks for Hard Escape) mitigates this, but `Ord50 > 0.25` still flags `12 / 50` ordinary traces at the single-block level.
   - **INT8 quantization drift**: Dynamic INT8 quantization shifts borderline probabilities near `p ≈ 0.5` relative to PyTorch FP32 (and minor rounding differences can appear across ONNX Runtime versions), though extreme scores remain tightly aligned.
   - **Not tested outside reasoning-token streaming**: If an upstream model suppresses or omits raw thinking tokens, or does not support `/v1/completions` continuation, Stage 2 / Soft Pivot / Hard Escape cannot operate.
   - **No GPQA/HealthBench/LCB raw data included**: All GPQA-Diamond, HealthBench, and newly collected coding benchmark traces are excluded from the repository to prevent benchmark contamination. The sanitized base training splits (`data/splits_v25_public.json`, ~4.2 MB) are included so external users can fine-tune stably with `200` of their own pairs.
@@ -125,12 +125,12 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 #### Stage 2 — DeBERTa Loop Verifier
 | Flag (`ENV`) | Default | Effect |
 |---|---:|---|
-| `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.25` | `P(LOOP)` threshold counted as a cumulative hit. Higher = fewer false positives. |
+| `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.20` | `P(LOOP)` threshold counted as a cumulative hit. Higher = fewer false positives. |
 | `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`) | `0.59` | Single-block `P(LOOP)` threshold for immediate Soft Pivot. |
 | `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
 | `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape (raised to at least `4` below `--early-hard-hits-blocks`). |
-| `--early-hard-hits-blocks` (`SOPHIA_EARLY_HARD_HITS_BLOCKS`) | `50` | Block threshold below which verifier Hard Escape requires at least `4` hits (`0` disables). |
-| `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `30` | Sliding block window for cumulative hits (`0` = unbounded). Drops stale hits across long traces. |
+| `--early-hard-hits-blocks` (`SOPHIA_EARLY_HARD_HITS_BLOCKS`) | `20` | Block threshold below which verifier Hard Escape requires at least `4` hits (`0` disables). |
+| `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `10` | Sliding block window for cumulative hits (`0` = unbounded). Drops stale hits across long traces. |
 | `--min-blocks-before-hard` (`SOPHIA_MIN_BLOCKS_BEFORE_HARD`) | `0` | Optional hard suppression before N blocks (`0` = disabled by default). |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
 

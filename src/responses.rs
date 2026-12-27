@@ -15,7 +15,8 @@ use tracing::{debug, info, warn};
 
 use crate::gate::{GateDecision, GateOptions, TriggerReason, TwoStageGate};
 use crate::logger::{
-    append_hard_pairs, append_trace, live_emit, InterventionEvent, LoggedToolCall, TraceRecord,
+    append_hard_pairs, append_trace, live_emit, write_live_state_atomic, InterventionEvent,
+    LoggedToolCall, TraceRecord,
 };
 use crate::proxy::{
     build_completion_body, build_continuation_prompt, compute_implicit_feedback,
@@ -1119,8 +1120,10 @@ async fn run_gated_responses_stream(
                             &state.live_tx,
                             &format!("\n\n=== [{ts}] {model} (responses) ===\n"),
                         );
+                        let _ = write_live_state_atomic(&state.config.live_state, &gate.live_snapshot(true)).await;
                     }
                     live_emit(&state.live_tx, piece);
+                    let prev_blocks = gate.blocks.len();
                     let decision = TwoStageGate::push_reasoning_async(
                         &mut gate,
                         piece,
@@ -1128,6 +1131,12 @@ async fn run_gated_responses_stream(
                         &state.verifier,
                     )
                     .await;
+                    for hit_notice in gate.take_live_hit_notices() {
+                        live_emit(&state.live_tx, &hit_notice);
+                    }
+                    if gate.blocks.len() != prev_blocks || !matches!(decision, GateDecision::Continue) {
+                        let _ = write_live_state_atomic(&state.config.live_state, &gate.live_snapshot(true)).await;
+                    }
                     if !matches!(decision, GateDecision::Continue) {
                         pending_decision = Some(decision);
                         break 'outer;
@@ -1144,6 +1153,9 @@ async fn run_gated_responses_stream(
     drop(byte_stream);
 
     if pending_decision.is_none() || client_aborted {
+        if live_header_sent {
+            let _ = write_live_state_atomic(&state.config.live_state, &gate.live_snapshot(false)).await;
+        }
         let should_log_hard = state.config.log_uncertain;
         let should_log_trace = state.config.log_all && !gate.accumulated_reasoning.is_empty();
         if should_log_hard || should_log_trace {
@@ -1358,6 +1370,7 @@ async fn run_gated_responses_stream(
                                 client_aborted = true;
                                 break 'intervene;
                             }
+                            let prev_blocks = gate.blocks.len();
                             let next_d = TwoStageGate::push_reasoning_async(
                                 &mut gate,
                                 &r_part,
@@ -1365,6 +1378,12 @@ async fn run_gated_responses_stream(
                                 &state.verifier,
                             )
                             .await;
+                            for hit_notice in gate.take_live_hit_notices() {
+                                live_emit(&state.live_tx, &hit_notice);
+                            }
+                            if gate.blocks.len() != prev_blocks || !matches!(next_d, GateDecision::Continue) {
+                                let _ = write_live_state_atomic(&state.config.live_state, &gate.live_snapshot(true)).await;
+                            }
                             if !matches!(next_d, GateDecision::Continue) {
                                 pending_decision = Some(next_d);
                                 escalated = true;
@@ -1598,6 +1617,9 @@ async fn run_gated_responses_stream(
         }
     }
 
+    if live_header_sent {
+        let _ = write_live_state_atomic(&state.config.live_state, &gate.live_snapshot(false)).await;
+    }
     let should_log_hard = state.config.log_uncertain;
     let should_log_trace = gate.triggered || gate.pivots_used > 0 || state.config.log_all;
     if should_log_hard || should_log_trace {
@@ -1703,6 +1725,7 @@ mod tests {
             hard_pairs_path: std::env::temp_dir().join("sophia_resp_hp_test.jsonl"),
             cache_dir: std::env::temp_dir(),
             live_log: std::env::temp_dir().join("sophia_resp_live_test.log"),
+            live_state: std::env::temp_dir().join("sophia_live_state_resp_test.json"),
             metrics_path: std::env::temp_dir().join("sophia_resp_metrics_test.jsonl"),
         }
     }

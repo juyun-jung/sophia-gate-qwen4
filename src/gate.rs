@@ -159,12 +159,12 @@ impl Default for GateOptions {
             stage1_sim_threshold: 0.82,
             stage1_revisit_min: 2,
             verifier_soft_threshold: 0.59,
-            verifier_hit_threshold: 0.25,
+            verifier_hit_threshold: 0.20,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
-            verifier_hit_window: 30,
+            verifier_hit_window: 10,
             min_blocks_before_hard: 0,
-            early_hard_hits_blocks: 50,
+            early_hard_hits_blocks: 20,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -228,6 +228,7 @@ pub struct TwoStageGate {
     pub pivots_used: usize,
     pub triggered: bool,
     pending_hard_pairs: Vec<HardPairRecord>,
+    pending_hit_notices: Vec<String>,
 }
 
 impl Default for TwoStageGate {
@@ -265,6 +266,7 @@ impl TwoStageGate {
             pivots_used: 0,
             triggered: false,
             pending_hard_pairs: Vec::new(),
+            pending_hit_notices: Vec::new(),
         }
     }
 
@@ -480,6 +482,39 @@ impl TwoStageGate {
         out
     }
 
+    /// Drain formatted inline hit notices for `/tmp/sophia_live_thinking.log`.
+    pub fn take_live_hit_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_hit_notices)
+    }
+
+    /// Build a live statusline snapshot reflecting the current block count, hits, and effective threshold.
+    pub fn live_snapshot(&self, active: bool) -> crate::logger::LiveStateSnapshot {
+        let blocks = self.blocks.len();
+        let threshold = if blocks < self.opts.early_hard_hits_blocks {
+            self.opts.verifier_hard_hits.max(4)
+        } else {
+            self.opts.verifier_hard_hits
+        };
+        let last_prob = self
+            .block_details
+            .iter()
+            .rev()
+            .find_map(|b| b.verifier_prob);
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        crate::logger::LiveStateSnapshot {
+            active,
+            blocks,
+            hits: self.verifier_hits,
+            threshold,
+            last_prob,
+            triggered: self.triggered,
+            updated_at,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn score_block(
         &mut self,
@@ -618,16 +653,20 @@ impl TwoStageGate {
                     Ok(p_loop) => {
                         verifier_prob = Some(p_loop);
                         let code_draft_exempt = is_code_block(&block) && jac < 0.85;
-                        if !code_draft_exempt && p_loop >= self.opts.verifier_hit_threshold {
-                            self.verifier_hit_indices.push_back(index);
-                            self.verifier_hits = self.verifier_hit_indices.len();
-                        }
-                        let hard_allowed = index >= self.opts.min_blocks_before_hard;
                         let effective_hard_hits = if index < self.opts.early_hard_hits_blocks {
                             self.opts.verifier_hard_hits.max(4)
                         } else {
                             self.opts.verifier_hard_hits
                         };
+                        if !code_draft_exempt && p_loop >= self.opts.verifier_hit_threshold {
+                            self.verifier_hit_indices.push_back(index);
+                            self.verifier_hits = self.verifier_hit_indices.len();
+                            self.pending_hit_notices.push(format!(
+                                "\n[sophia-gate: hit {}/{} b{} p={:.3} sim={:.3} rev={}]\n",
+                                self.verifier_hits, effective_hard_hits, index, p_loop, sim, rev82_w25
+                            ));
+                        }
+                        let hard_allowed = index >= self.opts.min_blocks_before_hard;
                         let is_hard_hits =
                             hard_allowed && !code_draft_exempt && self.verifier_hits >= effective_hard_hits;
                         let is_hard_revisit = hard_allowed
@@ -1726,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn requires_four_hits_before_block_50() {
+    fn requires_four_hits_before_early_block_threshold() {
         let embedder = HeuristicEmbedder::new();
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
         let mk_filler = |i: usize| -> String {
@@ -1738,7 +1777,7 @@ mod tests {
             format!("{p}, exploring distinct subcase {i} with unique variables alpha_{i}, beta_{i}, gamma_{i} and fresh derivation.\n")
         };
 
-        // Even with min_blocks_before_hard=0, early_hard_hits_blocks=50 requires 4 hits before block 50
+        // Even with min_blocks_before_hard=0, early_hard_hits_blocks=20 requires 4 hits before block 20
         let verifier = SeqVerifier::new(vec![0.40; 20]);
         let mut gate = TwoStageGate::new(GateOptions {
             sim_threshold: 0.99,
@@ -1751,9 +1790,9 @@ mod tests {
             stage1_revisit_min: 2,
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
-            verifier_hit_window: 30,
+            verifier_hit_window: 10,
             min_blocks_before_hard: 0,
-            early_hard_hits_blocks: 50,
+            early_hard_hits_blocks: 20,
             safetynet_revisit: 99,
             safetynet_streak: 99,
             ..GateOptions::default()
@@ -1771,12 +1810,12 @@ mod tests {
                 break;
             }
         }
-        assert!(gate.blocks.len() < 25, "should fire at 4th hit even before block 25, got {}", gate.blocks.len());
-        assert!(saw_3hits_no_escape, "3 hits before block 50 must not trigger HardEscape");
+        assert!(gate.blocks.len() < 20, "should fire at 4th hit even before block 20, got {}", gate.blocks.len());
+        assert!(saw_3hits_no_escape, "3 hits before block 20 must not trigger HardEscape");
         assert!(matches!(
             got_4hit,
             Some(GateDecision::HardEscape { reason: TriggerReason::VerifierLoop { hits: 4, safety_net: false, .. }, .. })
-        ), "expected 4-hit HardEscape before block 50, got {got_4hit:?}");
+        ), "expected 4-hit HardEscape before block 20, got {got_4hit:?}");
     }
 
     #[test]
@@ -1881,5 +1920,48 @@ mod tests {
 
         assert_eq!(g_char.finalize_blocks_for_log(), g_once.finalize_blocks_for_log());
         assert!(g_char.blocks.len() >= 2);
+    }
+
+    #[test]
+    fn live_snapshot_and_hit_notices_reflect_effective_threshold() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.40, 0.45]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            early_hard_hits_blocks: 20,
+            min_blocks_before_hard: 0,
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+
+        let base = "I should double check the database connection pool timeout setting carefully before writing code.\n";
+        gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier));
+        gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
+        let s0 = gate.live_snapshot(true);
+        assert!(s0.active);
+        assert_eq!(s0.blocks, 1);
+        assert_eq!(s0.hits, 0);
+        assert_eq!(s0.threshold, 4);
+
+        gate.push_reasoning_with_verifier(&format!("Actually, {base}"), &embedder, Some(&verifier));
+        gate.push_reasoning_with_verifier("Wait, end.", &embedder, Some(&verifier));
+        let notices = gate.take_live_hit_notices();
+        assert!(!notices.is_empty());
+        assert!(notices[0].contains("[sophia-gate: hit 1/4 b"));
+        assert!(gate.take_live_hit_notices().is_empty());
+        let s1 = gate.live_snapshot(true);
+        assert!(s1.hits >= 1);
+        assert_eq!(s1.threshold, 4);
+        assert!(s1.last_prob.is_some());
     }
 }
