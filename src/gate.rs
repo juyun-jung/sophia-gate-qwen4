@@ -111,6 +111,7 @@ pub struct GateOptions {
     pub verifier_soft_hits: usize,
     pub verifier_hard_hits: usize,
     pub verifier_hit_window: usize,
+    pub min_blocks_before_hard: usize,
     pub safetynet_revisit: usize,
     pub safetynet_min_prob: f32,
     pub safetynet_streak: usize,
@@ -134,6 +135,7 @@ impl GateOptions {
             verifier_soft_hits: cfg.verifier_soft_hits,
             verifier_hard_hits: cfg.verifier_hard_hits,
             verifier_hit_window: cfg.verifier_hit_window,
+            min_blocks_before_hard: cfg.min_blocks_before_hard,
             safetynet_revisit: cfg.safetynet_revisit,
             safetynet_min_prob: cfg.safetynet_min_prob,
             safetynet_streak: cfg.safetynet_streak,
@@ -159,6 +161,7 @@ impl Default for GateOptions {
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
+            min_blocks_before_hard: 25,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -616,12 +619,20 @@ impl TwoStageGate {
                             self.verifier_hit_indices.push_back(index);
                             self.verifier_hits = self.verifier_hit_indices.len();
                         }
+                        let hard_allowed = index >= self.opts.min_blocks_before_hard;
+                        let effective_hard_hits = if self.opts.min_blocks_before_hard > 0 && index < 50 {
+                            self.opts.verifier_hard_hits.max(4)
+                        } else {
+                            self.opts.verifier_hard_hits
+                        };
                         let is_hard_hits =
-                            !code_draft_exempt && self.verifier_hits >= self.opts.verifier_hard_hits;
-                        let is_hard_revisit = !code_draft_exempt
+                            hard_allowed && !code_draft_exempt && self.verifier_hits >= effective_hard_hits;
+                        let is_hard_revisit = hard_allowed
+                            && !code_draft_exempt
                             && rev82_w25 >= self.opts.safetynet_revisit
                             && p_loop >= self.opts.safetynet_min_prob;
-                        let is_hard_streak = !code_draft_exempt
+                        let is_hard_streak = hard_allowed
+                            && !code_draft_exempt
                             && self.same_state_streak >= self.opts.safetynet_streak
                             && p_loop >= self.opts.safetynet_min_prob;
                         let mut action_taken = "continue";
@@ -763,6 +774,9 @@ impl TwoStageGate {
                         pivot_index: self.pivots_used,
                         trigger_char_offset,
                     };
+                }
+                if index < self.opts.min_blocks_before_hard {
+                    return GateDecision::Continue;
                 }
                 self.triggered = true;
                 return GateDecision::HardEscape {
@@ -1120,6 +1134,7 @@ mod tests {
             max_block_chars: 500,
             answer_convergence_trigger: 0,
             max_pivots: 1,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
 
@@ -1165,6 +1180,7 @@ mod tests {
             max_block_chars: 500,
             answer_convergence_trigger: 0,
             max_pivots: 0,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
 
@@ -1339,6 +1355,7 @@ mod tests {
             max_pivots: 1,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
 
@@ -1384,6 +1401,7 @@ mod tests {
             max_pivots: 1,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
 
@@ -1449,6 +1467,7 @@ mod tests {
             stage1_revisit_min: 2,
             safetynet_streak: 4,
             safetynet_min_prob: 0.15,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
         let mut got_hard = None;
@@ -1477,6 +1496,7 @@ mod tests {
             stage1_revisit_min: 2,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
         let mut hard_rev = None;
@@ -1554,6 +1574,7 @@ mod tests {
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
             verifier_hit_window: 5,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
         assert_eq!(gate_dense.push_reasoning_with_verifier(base, &embedder, Some(&verifier_dense)), GateDecision::Continue);
@@ -1641,6 +1662,7 @@ mod tests {
             stage1_revisit_min: 2,
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
+            min_blocks_before_hard: 0,
             ..GateOptions::default()
         });
         let mut triggered = false;
@@ -1652,6 +1674,107 @@ mod tests {
             }
         }
         assert!(triggered, "verbatim repeated code blocks (jaccard >= 0.85) must trigger HardEscape");
+    }
+
+    #[test]
+    fn suppresses_hard_escape_before_min_blocks_before_hard() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.95; 20]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 40,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            verifier_hit_window: 30,
+            min_blocks_before_hard: 8,
+            ..GateOptions::default()
+        });
+        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
+        let mut early_hard = false;
+        for _ in 0..7 {
+            let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
+            if matches!(d, GateDecision::HardEscape { .. }) {
+                early_hard = true;
+            }
+        }
+        assert!(!early_hard, "must not HardEscape before block index 8");
+        assert!(gate.verifier_hits >= 3, "hits should still accumulate during warm-up blocks");
+
+        let mut fired_after = false;
+        for _ in 0..5 {
+            let d = gate.push_reasoning_with_verifier(&format!("Actually, {base}"), &embedder, Some(&verifier));
+            if matches!(d, GateDecision::HardEscape { .. }) {
+                fired_after = true;
+                break;
+            }
+        }
+        assert!(fired_after, "should HardEscape once index >= min_blocks_before_hard");
+    }
+
+    #[test]
+    fn requires_four_hits_before_block_50() {
+        let embedder = HeuristicEmbedder::new();
+        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
+        let mk_filler = |i: usize| -> String {
+            let p = match i % 3 {
+                0 => "Wait",
+                1 => "Actually",
+                _ => "Hmm",
+            };
+            format!("{p}, exploring distinct subcase {i} with unique variables alpha_{i}, beta_{i}, gamma_{i} and fresh derivation.\n")
+        };
+
+        // At block < 50 (with min_blocks_before_hard > 0), 3 hits must NOT trigger HardEscape,
+        // while the 4th hit SHOULD.
+        let verifier = SeqVerifier::new(vec![0.40; 40]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 40,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            verifier_hit_window: 30,
+            min_blocks_before_hard: 25,
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+        for i in 0..25 {
+            assert_eq!(gate.push_reasoning_with_verifier(&mk_filler(i), &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        // Reset hit count to isolate the post-warmup 3-hit vs 4-hit check before block 50
+        gate.verifier_hit_indices.clear();
+        gate.verifier_hits = 0;
+
+        let mut got_4hit = None;
+        let mut saw_3hits_no_escape = false;
+        for _ in 0..10 {
+            let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
+            if gate.verifier_hits == 3 && matches!(d, GateDecision::Continue) {
+                saw_3hits_no_escape = true;
+            }
+            if matches!(d, GateDecision::HardEscape { .. }) {
+                got_4hit = Some(d);
+                break;
+            }
+        }
+        assert!(gate.blocks.len() < 50, "expected to still be under block 50, got {}", gate.blocks.len());
+        assert!(saw_3hits_no_escape, "3 hits before block 50 must not trigger HardEscape");
+        assert!(matches!(
+            got_4hit,
+            Some(GateDecision::HardEscape { reason: TriggerReason::VerifierLoop { hits: 4, safety_net: false, .. }, .. })
+        ), "expected 4-hit HardEscape before block 50, got {got_4hit:?}");
     }
 
     #[test]

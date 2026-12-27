@@ -128,8 +128,9 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 | `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.25` | `P(LOOP)` threshold counted as a cumulative hit. Higher = fewer false positives. |
 | `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`) | `0.59` | Single-block `P(LOOP)` threshold for immediate Soft Pivot. |
 | `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
-| `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape. Raise to `4+` to be more conservative. |
+| `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape (requires at least `4` hits for blocks `< 50`). Raise to `4+` to be more conservative. |
 | `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `30` | Sliding block window for cumulative hits (`0` = unbounded). Drops stale hits across long traces. |
+| `--min-blocks-before-hard` (`SOPHIA_MIN_BLOCKS_BEFORE_HARD`) | `25` | Minimum completed thought blocks before loop/safetynet Hard Escape can fire (`0` disables). Prevents early-block false cutoffs. |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
 
 *(Code-drafting blocks containing fences or ≥3 code lines are exempt from Stage-2 loop hits unless lexical Jaccard similarity is `>= 0.85`, avoiding false alarms when iterating on code drafts.)*

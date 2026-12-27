@@ -123,6 +123,10 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 30)]
     pub verifier_hit_window: usize,
 
+    /// Minimum completed thought blocks required before loop/safetynet Hard Escape can fire (0 disables)
+    #[arg(long, env = "SOPHIA_MIN_BLOCKS_BEFORE_HARD", default_value_t = 25)]
+    pub min_blocks_before_hard: usize,
+
     /// SafetyNet revisit count within history_window that forces Hard Escape (with min prob)
     #[arg(long, env = "SOPHIA_SAFETYNET_REVISIT", default_value_t = 10)]
     pub safetynet_revisit: usize,
