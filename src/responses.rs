@@ -21,7 +21,8 @@ use crate::proxy::{
     build_completion_body, build_continuation_prompt, compute_implicit_feedback,
     drain_named_sse_events, drain_sse_events, estimate_delta_tokens, format_reason_brief,
     forward_request_headers, forward_response_headers, hash_last_user_prompt, reason_to_event,
-    render_qwen_chatml_prompt, send_openai_completion_with_keepalive, AppState, ThinkEndSplitter,
+    render_template_with_quoting, resolve_completion_prompt, send_openai_completion_with_keepalive,
+    AppState, RenderedTemplate, ThinkEndSplitter,
 };
 use crate::tool_parser::{ParsedEvent, ToolCallStreamParser};
 
@@ -370,38 +371,8 @@ async fn call_apply_template_responses(
     state: &AppState,
     fwd_headers: &reqwest::header::HeaderMap,
     payload: &Value,
-) -> anyhow::Result<String> {
-    let url = format!(
-        "{}/apply-template",
-        state.config.upstream.trim_end_matches('/')
-    );
-    let resp = state
-        .client
-        .post(&url)
-        .headers(fwd_headers.clone())
-        .json(payload)
-        .send()
-        .await?;
-    let status = resp.status();
-    if matches!(
-        status,
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-    ) {
-        info!(
-            status = %status,
-            api = "responses",
-            "upstream /apply-template unavailable; falling back to local Qwen ChatML renderer"
-        );
-        return Ok(render_qwen_chatml_prompt(payload));
-    }
-    let body: Value = resp.json().await?;
-    if !status.is_success() {
-        anyhow::bail!("apply-template HTTP {status}: {body}");
-    }
-    body.get("prompt")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow::anyhow!("apply-template response missing 'prompt' field"))
+) -> anyhow::Result<RenderedTemplate> {
+    render_template_with_quoting(state, fwd_headers, payload, "responses").await
 }
 
 pub async fn handle_responses(
@@ -1283,10 +1254,17 @@ async fn run_gated_responses_stream(
                 }
 
                 let continuation_prompt = build_continuation_prompt(
-                    &rendered_prompt,
+                    &rendered_prompt.prompt,
                     &gate.accumulated_reasoning,
                     &state.config.pivot_text,
                 );
+                let resolved_prompt = resolve_completion_prompt(
+                    &state,
+                    &fwd_headers,
+                    &continuation_prompt,
+                    rendered_prompt.sentinel.as_deref(),
+                )
+                .await;
                 gate.record_pivot_text(&state.config.pivot_text);
                 let pivot_tok = estimate_delta_tokens(&state.config.pivot_text);
                 reasoning_tokens += pivot_tok;
@@ -1294,7 +1272,7 @@ async fn run_gated_responses_stream(
 
                 let comp_body = build_completion_body(
                     &model,
-                    &continuation_prompt,
+                    resolved_prompt,
                     &request_body,
                     state.config.escape_max_tokens,
                     Some(state.config.pivot_presence_penalty),
@@ -1331,7 +1309,7 @@ async fn run_gated_responses_stream(
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut escalated = false;
 
-                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(2));
                 keepalive.tick().await;
                 'pivot_loop: loop {
                     let item = tokio::select! {
@@ -1347,7 +1325,6 @@ async fn run_gated_responses_stream(
                             continue;
                         }
                     };
-                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1370,6 +1347,7 @@ async fn run_gated_responses_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        keepalive.reset();
                         let (r_part, c_part) = splitter.push(piece);
                         if !r_part.is_empty() {
                             let dt = estimate_delta_tokens(&r_part);
@@ -1493,14 +1471,21 @@ async fn run_gated_responses_stream(
                 }
 
                 let continuation_prompt = build_continuation_prompt(
-                    &rendered_prompt,
+                    &rendered_prompt.prompt,
                     &gate.accumulated_reasoning,
                     escape_text,
                 );
+                let resolved_prompt = resolve_completion_prompt(
+                    &state,
+                    &fwd_headers,
+                    &continuation_prompt,
+                    rendered_prompt.sentinel.as_deref(),
+                )
+                .await;
                 generated_tokens += estimate_delta_tokens(escape_text);
                 let comp_body = build_completion_body(
                     &model,
-                    &continuation_prompt,
+                    resolved_prompt,
                     &request_body,
                     state.config.escape_max_tokens,
                     None,
@@ -1534,7 +1519,7 @@ async fn run_gated_responses_stream(
                 let mut parser = ToolCallStreamParser::with_tools(oai_tools.as_ref());
                 let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
-                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(2));
                 keepalive.tick().await;
                 loop {
                     let item = tokio::select! {
@@ -1550,7 +1535,6 @@ async fn run_gated_responses_stream(
                             continue;
                         }
                     };
-                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1573,6 +1557,7 @@ async fn run_gated_responses_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        keepalive.reset();
                         generated_tokens += estimate_delta_tokens(piece);
                         let events = parser.push(piece);
                         if !em
@@ -1696,6 +1681,7 @@ mod tests {
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
             min_blocks_before_hard: 0,
+            early_hard_hits_blocks: 0,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,

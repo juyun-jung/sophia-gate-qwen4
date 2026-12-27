@@ -653,7 +653,7 @@ pub(crate) fn estimate_delta_tokens(piece: &str) -> u64 {
 
 pub(crate) fn build_completion_body(
     model: &str,
-    prompt: &str,
+    prompt: Value,
     request_body: &Value,
     default_max_tokens: u64,
     presence_penalty_floor: Option<f32>,
@@ -661,7 +661,7 @@ pub(crate) fn build_completion_body(
 ) -> Value {
     let mut comp_body = Map::new();
     comp_body.insert("model".to_string(), json!(model));
-    comp_body.insert("prompt".to_string(), json!(prompt));
+    comp_body.insert("prompt".to_string(), prompt);
     comp_body.insert("stream".to_string(), json!(true));
     let orig_max = request_body
         .get("max_tokens")
@@ -722,7 +722,7 @@ pub(crate) fn build_continuation_prompt(rendered_prompt: &str, accumulated_reaso
 }
 
 /// Send POST `/v1/completions` while emitting SSE comment keepalives (`: keepalive\n\n`)
-/// every 5s so OpenAI clients do not hit idle stream timeouts during long prefills.
+/// every 2s so OpenAI clients do not hit idle stream timeouts during long prefills.
 pub(crate) async fn send_openai_completion_with_keepalive(
     client: &reqwest::Client,
     url: &str,
@@ -731,7 +731,7 @@ pub(crate) async fn send_openai_completion_with_keepalive(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut req_fut = Box::pin(client.post(url).headers(headers).json(body).send());
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
     tick.tick().await; // skip immediate first tick
     loop {
         tokio::select! {
@@ -1023,10 +1023,17 @@ async fn run_gated_stream(
 
                 // Build continuation prompt with pivot text and elevated presence_penalty (Item 5)
                 let continuation_prompt = build_continuation_prompt(
-                    &rendered_prompt,
+                    &rendered_prompt.prompt,
                     &gate.accumulated_reasoning,
                     &state.config.pivot_text,
                 );
+                let resolved_prompt = resolve_completion_prompt(
+                    &state,
+                    &fwd_headers,
+                    &continuation_prompt,
+                    rendered_prompt.sentinel.as_deref(),
+                )
+                .await;
                 gate.record_pivot_text(&state.config.pivot_text);
                 let pivot_tok = estimate_delta_tokens(&state.config.pivot_text);
                 reasoning_tokens += pivot_tok;
@@ -1034,7 +1041,7 @@ async fn run_gated_stream(
 
                 let comp_body = build_completion_body(
                     &model,
-                    &continuation_prompt,
+                    resolved_prompt,
                     &request_body,
                     state.config.escape_max_tokens,
                     Some(state.config.pivot_presence_penalty),
@@ -1086,7 +1093,7 @@ async fn run_gated_stream(
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut escalated = false;
 
-                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(2));
                 keepalive.tick().await;
                 'pivot_loop: loop {
                     let item = tokio::select! {
@@ -1102,7 +1109,6 @@ async fn run_gated_stream(
                             continue;
                         }
                     };
-                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1126,6 +1132,7 @@ async fn run_gated_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        keepalive.reset();
                         let (r_part, c_part) = splitter.push(piece);
                         if !r_part.is_empty() {
                             let dt = estimate_delta_tokens(&r_part);
@@ -1284,16 +1291,23 @@ async fn run_gated_stream(
                 }
 
                 let continuation_prompt = build_continuation_prompt(
-                    &rendered_prompt,
+                    &rendered_prompt.prompt,
                     &gate.accumulated_reasoning,
                     escape_text,
                 );
+                let resolved_prompt = resolve_completion_prompt(
+                    &state,
+                    &fwd_headers,
+                    &continuation_prompt,
+                    rendered_prompt.sentinel.as_deref(),
+                )
+                .await;
                 generated_tokens += estimate_delta_tokens(escape_text);
 
                 // Keep original presence_penalty for final answer generation
                 let comp_body = build_completion_body(
                     &model,
-                    &continuation_prompt,
+                    resolved_prompt,
                     &request_body,
                     state.config.escape_max_tokens,
                     None,
@@ -1343,7 +1357,7 @@ async fn run_gated_stream(
                 let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
 
-                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(2));
                 keepalive.tick().await;
                 loop {
                     let item = tokio::select! {
@@ -1359,7 +1373,6 @@ async fn run_gated_stream(
                             continue;
                         }
                     };
-                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1383,6 +1396,7 @@ async fn run_gated_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        keepalive.reset();
                         generated_tokens += estimate_delta_tokens(piece);
                         let events = parser.push(piece);
                         if !emit_parsed_events(
@@ -1678,13 +1692,277 @@ pub(crate) fn render_qwen_chatml_prompt(payload: &Value) -> String {
     out
 }
 
+/// All 33 Qwen4 added tokens that Splash's `PromptTokenizer.quote` prevents
+/// user/tool/template text from turning into real control tokens.
+const QWEN_ADDED_TOKENS: &[&str] = &[
+    "<|endoftext|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|object_ref_start|>",
+    "<|object_ref_end|>",
+    "<|box_start|>",
+    "<|box_end|>",
+    "<|quad_start|>",
+    "<|quad_end|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<tool_call>",
+    "</tool_call>",
+    "<|fim_prefix|>",
+    "<|fim_middle|>",
+    "<|fim_suffix|>",
+    "<|fim_pad|>",
+    "<|repo_name|>",
+    "<|file_sep|>",
+    "<tool_response>",
+    "</tool_response>",
+    "<think>",
+    "</think>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "<tts_pad>",
+    "<tts_text_bos>",
+    "<tts_text_eod>",
+    "<tts_text_bos_single>",
+    "<|audio_pad|>",
+];
+
+pub(crate) struct RenderedTemplate {
+    pub prompt: String,
+    pub sentinel: Option<String>,
+}
+
+fn quote_string_special_tokens(s: &str, sentinel: &str) -> (String, bool) {
+    if !s.contains('<') && !s.contains('\0') {
+        return (s.to_string(), false);
+    }
+    let normalized = if s.contains('\0') {
+        s.replace('\0', "\u{FFFD}")
+    } else {
+        s.to_string()
+    };
+    let mut quoted_any = false;
+    let mut out = String::with_capacity(normalized.len());
+    let mut pos = 0usize;
+    let bytes = normalized.as_bytes();
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            if let Some(&tok) = QWEN_ADDED_TOKENS
+                .iter()
+                .find(|t| normalized[pos..].starts_with(**t))
+            {
+                let split_rel = if tok.ends_with("|>") {
+                    tok.len() - 2
+                } else {
+                    tok.len() - 1
+                };
+                out.push_str(&tok[..split_rel]);
+                out.push_str(sentinel);
+                out.push_str(&tok[split_rel..]);
+                pos += tok.len();
+                quoted_any = true;
+                continue;
+            }
+        }
+        let ch = normalized[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    (out, quoted_any)
+}
+
+fn quote_value_special_tokens(val: &Value, sentinel: &str) -> (Value, bool) {
+    match val {
+        Value::String(s) => {
+            let (qs, changed) = quote_string_special_tokens(s, sentinel);
+            (Value::String(qs), changed)
+        }
+        Value::Array(arr) => {
+            let mut any = false;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let (qi, c) = quote_value_special_tokens(item, sentinel);
+                any |= c;
+                out.push(qi);
+            }
+            (Value::Array(out), any)
+        }
+        Value::Object(map) => {
+            let mut any = false;
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let (qk, kc) = quote_string_special_tokens(k, sentinel);
+                let (qv, vc) = quote_value_special_tokens(v, sentinel);
+                any |= kc || vc;
+                out.insert(qk, qv);
+            }
+            (Value::Object(out), any)
+        }
+        other => (other.clone(), false),
+    }
+}
+
+/// Insert a unique sentinel inside any literal Qwen4 added tokens appearing inside
+/// `messages`, `tools`, or `chat_template_kwargs` so `/apply-template` emits them
+/// intact for split `/tokenize` encoding (matching Splash's `PromptTokenizer.quote`).
+pub(crate) fn quote_payload_special_tokens(payload: &Value, sentinel: &str) -> (Value, bool) {
+    let Some(map) = payload.as_object() else {
+        return (payload.clone(), false);
+    };
+    let mut quoted_any = false;
+    let mut out = Map::with_capacity(map.len());
+    for (k, v) in map {
+        if matches!(k.as_str(), "messages" | "tools" | "chat_template_kwargs") {
+            let (qv, c) = quote_value_special_tokens(v, sentinel);
+            quoted_any |= c;
+            out.insert(k.clone(), qv);
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    (Value::Object(out), quoted_any)
+}
+
+pub(crate) async fn render_template_with_quoting(
+    state: &AppState,
+    fwd_headers: &reqwest::header::HeaderMap,
+    payload: &Value,
+    api_label: &str,
+) -> anyhow::Result<RenderedTemplate> {
+    let sentinel = format!("__sgq_{}__", uuid::Uuid::new_v4().simple());
+    let (marked_payload, quoted_any) = quote_payload_special_tokens(payload, &sentinel);
+    let body_to_send = if quoted_any { &marked_payload } else { payload };
+
+    let url = format!(
+        "{}/apply-template",
+        state.config.upstream.trim_end_matches('/')
+    );
+    let resp = state
+        .client
+        .post(&url)
+        .headers(fwd_headers.clone())
+        .json(body_to_send)
+        .send()
+        .await?;
+    let status = resp.status();
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        info!(
+            status = %status,
+            api = api_label,
+            "upstream /apply-template unavailable; falling back to local Qwen ChatML renderer"
+        );
+        return Ok(RenderedTemplate {
+            prompt: render_qwen_chatml_prompt(payload),
+            sentinel: None,
+        });
+    }
+    let body: Value = resp.json().await?;
+    if !status.is_success() {
+        anyhow::bail!("apply-template HTTP {status}: {body}");
+    }
+    let prompt = body
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("apply-template response missing 'prompt' field"))?;
+    Ok(RenderedTemplate {
+        prompt,
+        sentinel: if quoted_any { Some(sentinel) } else { None },
+    })
+}
+
+/// Convert a continuation prompt carrying `sentinel` marks into exact token IDs via
+/// Splash `POST /tokenize` so literal added tokens inside message text match Splash's
+/// `PromptTokenizer.encode` KV-cache prefix identically. Falls back cleanly to a raw
+/// string prompt when no sentinel is present or `/tokenize` is unavailable.
+pub(crate) async fn resolve_completion_prompt(
+    state: &AppState,
+    fwd_headers: &reqwest::header::HeaderMap,
+    continuation_prompt: &str,
+    sentinel: Option<&str>,
+) -> Value {
+    let Some(s) = sentinel else {
+        return Value::String(continuation_prompt.to_string());
+    };
+    if !continuation_prompt.contains(s) {
+        return Value::String(continuation_prompt.to_string());
+    }
+
+    let url = format!("{}/tokenize", state.config.upstream.trim_end_matches('/'));
+    let mut all_tokens: Vec<u64> = Vec::new();
+    for chunk in continuation_prompt.split(s) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let resp = match state
+            .client
+            .post(&url)
+            .headers(fwd_headers.clone())
+            .json(&json!({ "content": chunk, "add_special": false }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let status = r.status();
+                warn!("upstream /tokenize returned {status}; falling back to unquoted string prompt");
+                return Value::String(continuation_prompt.replace(s, ""));
+            }
+            Err(e) => {
+                warn!("upstream /tokenize failed: {e}; falling back to unquoted string prompt");
+                return Value::String(continuation_prompt.replace(s, ""));
+            }
+        };
+        let body: Value = match resp.json().await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("invalid JSON from /tokenize: {e}; falling back to unquoted string prompt");
+                return Value::String(continuation_prompt.replace(s, ""));
+            }
+        };
+        let Some(tokens) = body.get("tokens").and_then(|v| v.as_array()) else {
+            warn!("/tokenize response missing 'tokens' array; falling back to unquoted string prompt");
+            return Value::String(continuation_prompt.replace(s, ""));
+        };
+        for tok in tokens {
+            let Some(id) = tok.as_u64() else {
+                warn!("/tokenize response contained non-integer token; falling back to unquoted string prompt");
+                return Value::String(continuation_prompt.replace(s, ""));
+            };
+            all_tokens.push(id);
+        }
+    }
+
+    if all_tokens.is_empty() {
+        return Value::String(continuation_prompt.replace(s, ""));
+    }
+    Value::Array(all_tokens.into_iter().map(Value::from).collect())
+}
+
 async fn call_apply_template(
     state: &AppState,
     fwd_headers: &reqwest::header::HeaderMap,
     request_body: &Value,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<RenderedTemplate> {
     let mut payload = Map::new();
-    for key in ["model", "messages", "reasoning_effort", "cache_salt"] {
+    for key in [
+        "model",
+        "messages",
+        "reasoning_effort",
+        "preserve_thinking",
+        "enable_thinking",
+        "chat_template_kwargs",
+        "tool_choice",
+        "parallel_tool_calls",
+        "response_format",
+        "cache_salt",
+    ] {
         if let Some(v) = request_body.get(key) {
             if !v.is_null() {
                 payload.insert(key.to_string(), v.clone());
@@ -1699,36 +1977,7 @@ async fn call_apply_template(
     payload.insert("add_generation_prompt".to_string(), json!(true));
     let payload_val = Value::Object(payload);
 
-    let url = format!(
-        "{}/apply-template",
-        state.config.upstream.trim_end_matches('/')
-    );
-    let resp = state
-        .client
-        .post(&url)
-        .headers(fwd_headers.clone())
-        .json(&payload_val)
-        .send()
-        .await?;
-    let status = resp.status();
-    if matches!(
-        status,
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-    ) {
-        info!(
-            status = %status,
-            "upstream /apply-template unavailable; falling back to local Qwen ChatML renderer"
-        );
-        return Ok(render_qwen_chatml_prompt(&payload_val));
-    }
-    let body: Value = resp.json().await?;
-    if !status.is_success() {
-        anyhow::bail!("apply-template HTTP {status}: {body}");
-    }
-    body.get("prompt")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow::anyhow!("apply-template response missing 'prompt' field"))
+    render_template_with_quoting(state, fwd_headers, &payload_val, "openai").await
 }
 
 #[cfg(test)]
@@ -1758,6 +2007,7 @@ mod tests {
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
             min_blocks_before_hard: 0,
+            early_hard_hits_blocks: 0,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -2136,14 +2386,14 @@ mod tests {
             "max_tokens": 1000,
             "temperature": 0.6,
         });
-        let b1 = build_completion_body("m", "p", &req, 4096, Some(0.25), 350);
+        let b1 = build_completion_body("m", json!("p"), &req, 4096, Some(0.25), 350);
         assert_eq!(b1["max_tokens"], 650);
         // Floor at 64 when almost exhausted so final answer can still close cleanly
-        let b2 = build_completion_body("m", "p", &req, 4096, None, 990);
+        let b2 = build_completion_body("m", json!("p"), &req, 4096, None, 990);
         assert_eq!(b2["max_tokens"], 64);
         // Never exceeds orig_max even if orig_max < 64
         let tiny = json!({ "max_completion_tokens": 40 });
-        let b3 = build_completion_body("m", "p", &tiny, 4096, None, 35);
+        let b3 = build_completion_body("m", json!("p"), &tiny, 4096, None, 35);
         assert_eq!(b3["max_tokens"], 40);
         assert_eq!(estimate_delta_tokens(""), 0);
         assert_eq!(estimate_delta_tokens("a"), 1);
@@ -2451,5 +2701,105 @@ mod tests {
         assert!(raw_sse.contains("sophia-gate: hard escape"));
         assert!(raw_sse.contains("Recovered via ChatML fallback."));
         let _ = tokio::fs::remove_file(&log_path).await;
+    }
+
+    #[test]
+    fn quote_payload_special_tokens_marks_only_template_subtrees_at_bpe_boundary() {
+        let sentinel = "__SGQ__";
+        let plain = json!({
+            "model": "</think>",
+            "messages": [{"role": "user", "content": "normal text with <div> tag"}]
+        });
+        let (unchanged, quoted) = quote_payload_special_tokens(&plain, sentinel);
+        assert!(!quoted);
+        assert_eq!(unchanged["model"], "</think>");
+        assert_eq!(unchanged["messages"][0]["content"], "normal text with <div> tag");
+
+        let payload = json!({
+            "model": "<|im_end|>",
+            "messages": [
+                {"role": "user", "content": "a</think>b<|im_end|>c<tool_call>d\0e"}
+            ],
+            "tools": [
+                {"name": "t", "description": "uses </tool_call>", "z": 1, "a": 2}
+            ]
+        });
+        let (marked, quoted) = quote_payload_special_tokens(&payload, sentinel);
+        assert!(quoted);
+        assert_eq!(marked["model"], "<|im_end|>");
+        assert_eq!(
+            marked["messages"][0]["content"],
+            "a</think__SGQ__>b<|im_end__SGQ__|>c<tool_call__SGQ__>d\u{FFFD}e"
+        );
+        assert_eq!(marked["tools"][0]["description"], "uses </tool_call__SGQ__>");
+        let tool_keys: Vec<&str> = marked["tools"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(tool_keys, vec!["name", "description", "z", "a"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_completion_prompt_fast_path_tokenize_and_fallback() {
+        let mock_app = Router::new().route(
+            "/tokenize",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["add_special"], false);
+                let content = body["content"].as_str().unwrap_or("");
+                let toks: Vec<u64> = content.bytes().map(|b| b as u64).collect();
+                axum::Json(json!({ "tokens": toks }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let log_path = std::env::temp_dir().join("sophia_resolve_tok.jsonl");
+        let state = AppState {
+            config: Arc::new(test_config(format!("http://{addr}"), log_path.clone(), 0)),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        // Fast path: None sentinel returns raw string
+        let p_none = resolve_completion_prompt(&state, &reqwest::header::HeaderMap::new(), "hello", None).await;
+        assert_eq!(p_none, json!("hello"));
+
+        // Sentinel present: splits and concatenates token IDs
+        let p_tok = resolve_completion_prompt(
+            &state,
+            &reqwest::header::HeaderMap::new(),
+            "ab__SGQ__cd",
+            Some("__SGQ__"),
+        )
+        .await;
+        assert_eq!(p_tok, json!([97, 98, 99, 100]));
+
+        // Fallback when /tokenize returns 404
+        let fallback_app = Router::new();
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(fb_listener, fallback_app).await.unwrap() });
+        let fb_state = AppState {
+            config: Arc::new(test_config(format!("http://{fb_addr}"), log_path, 0)),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let p_fb = resolve_completion_prompt(
+            &fb_state,
+            &reqwest::header::HeaderMap::new(),
+            "ab__SGQ__cd",
+            Some("__SGQ__"),
+        )
+        .await;
+        assert_eq!(p_fb, json!("abcd"));
     }
 }

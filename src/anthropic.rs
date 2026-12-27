@@ -20,7 +20,8 @@ use crate::proxy::{
     build_completion_body, build_continuation_prompt, compute_implicit_feedback,
     drain_named_sse_events, drain_sse_events, estimate_delta_tokens, format_reason_brief,
     forward_request_headers, forward_response_headers, hash_last_user_prompt, reason_to_event,
-    render_qwen_chatml_prompt, AppState, ThinkEndSplitter,
+    render_template_with_quoting, resolve_completion_prompt, AppState, RenderedTemplate,
+    ThinkEndSplitter,
 };
 use crate::tool_parser::{ParsedEvent, ToolCallStreamParser};
 
@@ -80,12 +81,22 @@ fn convert_text_or_blocks(value: &Value) -> Value {
         Value::Array(arr) => {
             let mut parts: Vec<Value> = Vec::new();
             for b in arr {
-                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                        parts.push(json!({ "type": "text", "text": t }));
+                match b.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => {
+                        if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                            parts.push(json!({ "type": "text", "text": t }));
+                        }
                     }
-                } else if let Some(v) = b.get("text").and_then(|v| v.as_str()) {
-                    parts.push(json!({ "type": "text", "text": v }));
+                    Some("tool_reference") => {
+                        if let Some(name) = b.get("tool_name").and_then(|v| v.as_str()) {
+                            parts.push(json!({ "type": "text", "text": format!("\nAvailable tool: {name}\n") }));
+                        }
+                    }
+                    _ => {
+                        if let Some(v) = b.get("text").and_then(|v| v.as_str()) {
+                            parts.push(json!({ "type": "text", "text": v }));
+                        }
+                    }
                 }
             }
             if parts.is_empty() && !arr.is_empty() {
@@ -97,6 +108,135 @@ fn convert_text_or_blocks(value: &Value) -> Value {
         Value::Null => json!(""),
         other => json!(other.to_string()),
     }
+}
+
+fn is_tool_change_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(|t| t.as_str()),
+        Some("tool_addition" | "tool_removal")
+    )
+}
+
+fn convert_anthropic_tool_def(t: &Value) -> Option<(String, Value)> {
+    let name = t.get("name").and_then(|v| v.as_str())?;
+    // Preserve exact Chat key order: name, description, parameters, strict.
+    let mut function = Map::new();
+    function.insert("name".to_string(), json!(name));
+    if let Some(desc) = t.get("description").and_then(|v| v.as_str()) {
+        function.insert("description".to_string(), json!(desc));
+    }
+    let params = t
+        .get("input_schema")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    function.insert("parameters".to_string(), params);
+    if let Some(strict) = t.get("strict") {
+        function.insert("strict".to_string(), strict.clone());
+    }
+    Some((
+        name.to_string(),
+        json!({
+            "type": "function",
+            "function": Value::Object(function)
+        }),
+    ))
+}
+
+fn build_offered_tools(body: &Value) -> Option<Vec<Value>> {
+    let declared: Option<Vec<(String, Value)>> = body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(convert_anthropic_tool_def).collect());
+
+    let changes: Vec<&Value> = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|msgs| {
+            msgs.iter()
+                .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+                .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
+                .flat_map(|blocks| blocks.iter())
+                .filter(|b| is_tool_change_block(b))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if changes.is_empty() {
+        return declared
+            .filter(|v| !v.is_empty())
+            .map(|v| v.into_iter().map(|(_, tool)| tool).collect());
+    }
+
+    let mut offered: Map<String, Value> = Map::new();
+    if let Some(list) = declared {
+        for (name, tool) in list {
+            offered.insert(name, tool);
+        }
+    }
+    let mut removed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for block in changes {
+        let kind = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(tool_spec) = block.get("tool") else {
+            continue;
+        };
+        let form = tool_spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let name = if kind == "tool_addition" && form == "tool_definition" {
+            let Some(def) = tool_spec.get("definition") else {
+                continue;
+            };
+            let Some((def_name, def_val)) = convert_anthropic_tool_def(def) else {
+                continue;
+            };
+            offered.insert(def_name.clone(), def_val);
+            def_name
+        } else if form == "tool_reference" {
+            let Some(n) = tool_spec.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !offered.contains_key(n) {
+                continue;
+            }
+            n.to_string()
+        } else {
+            continue;
+        };
+        if kind == "tool_removal" {
+            removed.insert(name);
+        } else {
+            removed.remove(&name);
+        }
+    }
+    let out: Vec<Value> = offered
+        .into_iter()
+        .filter(|(name, _)| !removed.contains(name))
+        .map(|(_, tool)| tool)
+        .collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn extract_response_format(body: &Value) -> Option<Value> {
+    let output_format = body
+        .pointer("/output_config/format")
+        .or_else(|| body.get("output_format"))?;
+    if output_format.get("type").and_then(|v| v.as_str()) != Some("json_schema") {
+        return None;
+    }
+    let schema = output_format.get("schema")?;
+    if !matches!(schema, Value::Object(_) | Value::Bool(_)) {
+        return None;
+    }
+    Some(json!({
+        "type": "json_schema",
+        "json_schema": {
+            "schema": schema.clone(),
+            "strict": true
+        }
+    }))
 }
 
 fn extract_preserve_thinking(body: &Value) -> bool {
@@ -205,7 +345,12 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
                         }
                         messages.push(Value::Object(out_msg));
                     } else if role == "system" {
-                        if let Some(content) = convert_system_content(&Value::Array(blocks.clone())) {
+                        let filtered: Vec<Value> = blocks
+                            .iter()
+                            .filter(|b| !is_tool_change_block(b))
+                            .cloned()
+                            .collect();
+                        if let Some(content) = convert_system_content(&Value::Array(filtered)) {
                             messages.push(json!({ "role": "system", "content": content }));
                         }
                     } else {
@@ -269,37 +414,11 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
         payload.insert("model".to_string(), model.clone());
     }
     payload.insert("messages".to_string(), Value::Array(messages));
-    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
-        if !tools.is_empty() {
-            let oai_tools: Vec<Value> = tools
-                .iter()
-                .filter_map(|t| {
-                    let name = t.get("name").and_then(|v| v.as_str())?;
-                    // Preserve exact Chat key order: name, description, parameters, strict.
-                    let mut function = Map::new();
-                    function.insert("name".to_string(), json!(name));
-                    if let Some(desc) = t.get("description").and_then(|v| v.as_str()) {
-                        function.insert("description".to_string(), json!(desc));
-                    }
-                    let params = t
-                        .get("input_schema")
-                        .filter(|v| !v.is_null())
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    function.insert("parameters".to_string(), params);
-                    if let Some(strict) = t.get("strict") {
-                        function.insert("strict".to_string(), strict.clone());
-                    }
-                    Some(json!({
-                        "type": "function",
-                        "function": Value::Object(function)
-                    }))
-                })
-                .collect();
-            if !oai_tools.is_empty() {
-                payload.insert("tools".to_string(), Value::Array(oai_tools));
-            }
-        }
+    if let Some(oai_tools) = build_offered_tools(body) {
+        payload.insert("tools".to_string(), Value::Array(oai_tools));
+    }
+    if let Some(response_format) = extract_response_format(body) {
+        payload.insert("response_format".to_string(), response_format);
     }
     if extract_preserve_thinking(body) {
         payload.insert("preserve_thinking".to_string(), json!(true));
@@ -335,7 +454,7 @@ pub(crate) fn anthropic_to_template_payload(body: &Value) -> Value {
     Value::Object(payload)
 }
 
-/// Send POST `/v1/completions` while emitting Anthropic SSE `ping` events every 5s
+/// Send POST `/v1/completions` while emitting Anthropic SSE `ping` events every 2s
 /// so Claude Code does not hit its network retry timeout during long prefills.
 async fn send_completion_with_keepalive(
     client: &reqwest::Client,
@@ -345,7 +464,7 @@ async fn send_completion_with_keepalive(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut req_fut = Box::pin(client.post(url).headers(headers).json(body).send());
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
     tick.tick().await; // skip immediate first tick
     loop {
         tokio::select! {
@@ -362,39 +481,9 @@ async fn call_apply_template_anthropic(
     state: &AppState,
     fwd_headers: &reqwest::header::HeaderMap,
     request_body: &Value,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<RenderedTemplate> {
     let payload = anthropic_to_template_payload(request_body);
-    let url = format!(
-        "{}/apply-template",
-        state.config.upstream.trim_end_matches('/')
-    );
-    let resp = state
-        .client
-        .post(&url)
-        .headers(fwd_headers.clone())
-        .json(&payload)
-        .send()
-        .await?;
-    let status = resp.status();
-    if matches!(
-        status,
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-    ) {
-        info!(
-            status = %status,
-            api = "anthropic",
-            "upstream /apply-template unavailable; falling back to local Qwen ChatML renderer"
-        );
-        return Ok(render_qwen_chatml_prompt(&payload));
-    }
-    let body: Value = resp.json().await?;
-    if !status.is_success() {
-        anyhow::bail!("apply-template HTTP {status}: {body}");
-    }
-    body.get("prompt")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow::anyhow!("apply-template response missing 'prompt' field"))
+    render_template_with_quoting(state, fwd_headers, &payload, "anthropic").await
 }
 
 /// Rewrite `thinking.display` from `"omitted"` / `"updates"` to `"summarized"`
@@ -943,10 +1032,17 @@ async fn run_gated_anthropic_stream(
                 }
 
                 let continuation_prompt = build_continuation_prompt(
-                    &rendered_prompt,
+                    &rendered_prompt.prompt,
                     &gate.accumulated_reasoning,
                     &state.config.pivot_text,
                 );
+                let resolved_prompt = resolve_completion_prompt(
+                    &state,
+                    &fwd_headers,
+                    &continuation_prompt,
+                    rendered_prompt.sentinel.as_deref(),
+                )
+                .await;
                 gate.record_pivot_text(&state.config.pivot_text);
                 let pivot_tok = estimate_delta_tokens(&state.config.pivot_text);
                 reasoning_tokens += pivot_tok;
@@ -954,7 +1050,7 @@ async fn run_gated_anthropic_stream(
 
                 let comp_body = build_completion_body(
                     &model,
-                    &continuation_prompt,
+                    resolved_prompt,
                     &request_body,
                     state.config.escape_max_tokens,
                     Some(state.config.pivot_presence_penalty),
@@ -989,7 +1085,7 @@ async fn run_gated_anthropic_stream(
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut escalated = false;
 
-                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(2));
                 keepalive.tick().await;
                 'pivot_loop: loop {
                     let item = tokio::select! {
@@ -1006,7 +1102,6 @@ async fn run_gated_anthropic_stream(
                             continue;
                         }
                     };
-                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1026,6 +1121,7 @@ async fn run_gated_anthropic_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        keepalive.reset();
                         let (r_part, c_part) = splitter.push(piece);
                         if !r_part.is_empty() {
                             let dt = estimate_delta_tokens(&r_part);
@@ -1144,14 +1240,21 @@ async fn run_gated_anthropic_stream(
                 }
 
                 let continuation_prompt = build_continuation_prompt(
-                    &rendered_prompt,
+                    &rendered_prompt.prompt,
                     &gate.accumulated_reasoning,
                     escape_text,
                 );
+                let resolved_prompt = resolve_completion_prompt(
+                    &state,
+                    &fwd_headers,
+                    &continuation_prompt,
+                    rendered_prompt.sentinel.as_deref(),
+                )
+                .await;
                 generated_tokens += estimate_delta_tokens(escape_text);
                 let comp_body = build_completion_body(
                     &model,
-                    &continuation_prompt,
+                    resolved_prompt,
                     &request_body,
                     state.config.escape_max_tokens,
                     None,
@@ -1183,7 +1286,7 @@ async fn run_gated_anthropic_stream(
                 let mut parser = ToolCallStreamParser::with_tools(tools.as_ref());
                 let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
-                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(2));
                 keepalive.tick().await;
                 loop {
                     let item = tokio::select! {
@@ -1200,7 +1303,6 @@ async fn run_gated_anthropic_stream(
                             continue;
                         }
                     };
-                    keepalive.reset();
                     let bytes = match item {
                         Ok(b) => b,
                         Err(e) => {
@@ -1220,6 +1322,7 @@ async fn run_gated_anthropic_stream(
                         if piece.is_empty() {
                             continue;
                         }
+                        keepalive.reset();
                         generated_tokens += estimate_delta_tokens(piece);
                         let events = parser.push(piece);
                         if !emit_anthropic_parsed_events(
@@ -1398,6 +1501,7 @@ mod tests {
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
             min_blocks_before_hard: 0,
+            early_hard_hits_blocks: 0,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -1636,6 +1740,7 @@ mod tests {
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
             min_blocks_before_hard: 0,
+            early_hard_hits_blocks: 0,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -1717,6 +1822,170 @@ mod tests {
         assert_eq!(rec["triggered"], true);
         assert_eq!(rec["escaped_tool_calls"][0]["name"], "Bash");
         assert_eq!(rec["escaped_tool_calls"][0]["arguments"], "{\"command\":\"echo ok\"}");
+        let _ = tokio::fs::remove_file(&log_path).await;
+    }
+
+    #[test]
+    fn converts_tool_reference_response_format_and_system_tool_changes() {
+        let out = anthropic_to_template_payload(&json!({
+            "model": "local/test",
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            },
+            "tools": [
+                {"name": "Keep", "input_schema": {"type": "object"}},
+                {"name": "DropMe", "input_schema": {"type": "object"}}
+            ],
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "Extra note."},
+                    {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "DropMe"}},
+                    {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {
+                        "name": "Added",
+                        "description": "new tool",
+                        "input_schema": {"type": "object"}
+                    }}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "tool_reference", "tool_name": "ExitPlanMode"}
+                    ]}
+                ]}
+            ]
+        }));
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "Extra note.");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["content"], "\nAvailable tool: ExitPlanMode\n");
+        assert_eq!(
+            out["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+                    "strict": true
+                }
+            })
+        );
+        let tool_names: Vec<&str> = out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_names, vec!["Keep", "Added"]);
+    }
+
+    #[tokio::test]
+    async fn anthropic_emits_ping_despite_upstream_sse_comments() {
+        async fn mock_completions_with_comments(_body: axum::Json<Value>) -> Response {
+            let s = futures::stream::iter(vec![
+                Ok::<Bytes, Infallible>(Bytes::from_static(b": splash-keepalive\n\n")),
+                Ok::<Bytes, Infallible>(Bytes::from_static(b": splash-keepalive\n\n")),
+                Ok::<Bytes, Infallible>(Bytes::from_static(b": splash-keepalive\n\n")),
+                Ok::<Bytes, Infallible>(Bytes::from_static(b": splash-keepalive\n\n")),
+                Ok::<Bytes, Infallible>(Bytes::from_static(b": splash-keepalive\n\n")),
+                Ok::<Bytes, Infallible>(Bytes::from_static(
+                    b"data: {\"choices\":[{\"text\":\"Final answer.\"}]}\n\ndata: [DONE]\n\n",
+                )),
+            ])
+            .then(|item| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                item
+            });
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }
+
+        let mock_app = Router::new()
+            .route("/v1/messages", post(mock_anthropic_messages))
+            .route("/apply-template", post(mock_apply_template))
+            .route("/v1/completions", post(mock_completions_with_comments));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "sophia_ping_starvation_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let config = Config {
+            listen: "127.0.0.1:0".to_string(),
+            upstream: format!("http://{mock_addr}"),
+            embedder: EmbedderKind::Heuristic,
+            sim_threshold: 0.80,
+            streak_trigger: 2,
+            min_block_chars: 30,
+            history_window: 10,
+            verifier: false,
+            no_verifier: true,
+            verifier_model_dir: std::env::temp_dir(),
+            verifier_threads: 1,
+            stage1_sim_threshold: 0.82,
+            stage1_revisit_min: 2,
+            verifier_soft_threshold: 0.59,
+            verifier_hit_threshold: 0.25,
+            verifier_soft_hits: 2,
+            verifier_hard_hits: 3,
+            verifier_hit_window: 30,
+            min_blocks_before_hard: 0,
+            early_hard_hits_blocks: 0,
+            safetynet_revisit: 10,
+            safetynet_min_prob: 0.15,
+            safetynet_streak: 4,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            pivot_text: "\n[PIVOT]\n".to_string(),
+            pivot_presence_penalty: 0.25,
+            dynamic_budget: true,
+            no_dynamic_budget: false,
+            escape_text: "Finalizing.\n</think>\n".to_string(),
+            escape_text_tools: "Finalizing.\n</think>\n".to_string(),
+            escape_max_tokens: 1024,
+            log_path: log_path.clone(),
+            log_all: false,
+            log_uncertain: false,
+            hard_pairs_path: std::env::temp_dir().join("sophia_hard_pairs_ping_test.jsonl"),
+            cache_dir: std::env::temp_dir(),
+            live_log: std::env::temp_dir().join("sophia_live_ping_test.log"),
+            metrics_path: std::env::temp_dir().join("sophia_metrics_ping_test.jsonl"),
+        };
+        let state = AppState {
+            config: Arc::new(config),
+            embedder: Arc::new(HeuristicEmbedder::new()),
+            verifier: None,
+            client: reqwest::Client::new(),
+            live_tx: None,
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let proxy_app = build_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await.unwrap() });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/messages"))
+            .json(&json!({
+                "model": "local/test",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_sse = resp.text().await.unwrap();
+        assert!(raw_sse.contains("event: ping"), "expected ping keepalive despite SSE comments: {raw_sse}");
+        assert!(raw_sse.contains("Final answer."));
         let _ = tokio::fs::remove_file(&log_path).await;
     }
 }
