@@ -7,8 +7,8 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 2. **Stage 2 — Loop verifier (`DeBERTa-v3-xsmall` INT8 via ONNX Runtime, ~83 MB)**
    Runs on CPU only when Stage 1 flags a revisit (`sim >= 0.82`, `revisit >= 2`), distinguishing genuine iterative checking (`PROGRESS`) from unproductive repetition (`LOOP`).
 3. **Escalating intervention**
-   - **Soft Pivot**: Injects a short redirection prompt inside `<think>` with a mild `presence_penalty` so the model can finish naturally.
-   - **Hard Escape**: Closes `</think>` and continues directly to the final answer or tool call if looping persists or safety-net limits trip.
+   - **Soft Pivot** *(optional, **OFF by default**: `--max-pivots 0`)*: On upstreams that preserve `</think>`, injects a short redirection prompt inside `<think>` with a mild `presence_penalty` so the model can finish naturally. Disabled by default because Splash's `/v1/completions` strips `</think>` (see [Why Soft Pivot Is Disabled by Default on Splash](#why-soft-pivot-is-disabled-by-default-on-splash)).
+   - **Hard Escape**: Closes `</think>` and continues directly to the final answer or tool call if looping persists or safety-net limits trip. On tool-calling agent turns, `--escape-text-tools` nudges the model to invoke the next tool/action instead of concluding early.
    - Both interventions strictly respect the caller's original `max_tokens` and `thinking_token_budget`.
 4. **Optional local data collection & custom retraining (OFF by default)**
    If you want to adapt the verifier to your own workloads, you can opt in to local hard-pair logging (`--log-uncertain true`) and retrain a custom INT8 ONNX model with `scripts/retrain_v25.py` (see [Optional: Data Collection & Custom Retraining](#optional-data-collection--custom-retraining)).
@@ -148,8 +148,24 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 |---|---:|---|
 | `--max-pivots` (`SOPHIA_MAX_PIVOTS`) | `0` | Soft Pivots allowed before Hard Escape (`0` jumps straight to Hard Escape — recommended default for Splash, whose `/v1/completions` strips `</think>` special tokens; set `1` only on upstreams that preserve `</think>`). |
 | `--pivot-presence-penalty` (`SOPHIA_PIVOT_PRESENCE_PENALTY`) | `0.25` | `presence_penalty` floor applied during Soft Pivot continuation. |
-| `--pivot-text` / `--escape-text` | English default | Custom Soft Pivot / Hard Escape prompt text (e.g., localize for non-English models). |
+| `--pivot-text` / `--escape-text` / `--escape-text-tools` | English default | Custom Soft Pivot, plain Hard Escape, and tool-turn Hard Escape prompt text (`--escape-text-tools` nudges agentic turns to invoke the next tool/action instead of concluding). |
 | `--no-dynamic-budget` (`SOPHIA_DYNAMIC_BUDGET=false`) | auto-inject `true` | Disable automatic `thinking_token_budget` injection on OpenAI requests that omit it. |
+
+##### Why Soft Pivot Is Disabled by Default on Splash
+- Splash's `/v1/chat/completions` rejects assistant prefill, so mid-`<think>` continuation must go through `/v1/completions`.
+- Splash's `/v1/completions` runs without a `chat_format` (`tags = ()`) and decodes with `skip_special_tokens=True`, silently stripping Qwen4 special tokens (`</think>`, `<tool_call>`, `</tool_call>`).
+- Because `</think>` never appears in the continuation stream after a Soft Pivot, `sophia-gate` cannot detect where thinking ends: final answers and tool calls stay trapped inside `reasoning_content` / `thinking` with empty `content`, and already-finalized answers can be re-scored as thinking and falsely cut off mid-output.
+- **Hard Escape** avoids this because `sophia-gate` appends `</think>\n` itself in the continuation prompt (`src/tool_parser.rs` also recovers Splash-stripped bare `<function=NAME>...</function>` tool calls using the request's declared tool whitelist, and `--escape-text-tools` nudges tool-using agents to invoke the next tool immediately rather than stopping with a summary).
+- **Related options**:
+  - **Soft Pivot** *(active only when `--max-pivots >= 1` on upstreams that preserve `</think>`)*:
+    - `--max-pivots` (`SOPHIA_MAX_PIVOTS`, default `0`) — number of Soft Pivots before Hard Escape (`0` disables Soft Pivot).
+    - `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`, default `0.59`) — single-block `P(LOOP)` threshold for Soft Pivot.
+    - `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`, default `2`) — cumulative hits within `--verifier-hit-window` for Soft Pivot.
+    - `--pivot-text` (`SOPHIA_PIVOT_TEXT`) — redirection prompt injected inside `<think>`.
+    - `--pivot-presence-penalty` (`SOPHIA_PIVOT_PRESENCE_PENALTY`, default `0.25`) — `presence_penalty` floor applied during Soft Pivot continuation.
+  - **Hard Escape**:
+    - `--escape-text` (`SOPHIA_ESCAPE_TEXT`) — continuation prefill ending in `</think>\n` for plain requests.
+    - `--escape-text-tools` (`SOPHIA_ESCAPE_TEXT_TOOLS`) — continuation prefill ending in `</think>\n` for requests that declare `tools` (agentic turns).
 
 #### Quick Presets
 ```bash

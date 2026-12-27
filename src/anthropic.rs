@@ -1001,11 +1001,12 @@ async fn run_gated_anthropic_stream(
                     detail = %brief,
                     "hard escape triggered; closing thinking block and finalizing"
                 );
+                let escape_text = state.config.escape_text_for(tools.is_some());
                 interventions.push(reason_to_event(
                     "hard_escape",
                     &reason,
                     trigger_char_offset,
-                    state.config.escape_text.clone(),
+                    escape_text.to_string(),
                 ));
                 let notice = format!("\n[sophia-gate: hard escape ({brief}), finalizing]\n");
                 live_emit(&state.live_tx, &notice);
@@ -1021,9 +1022,9 @@ async fn run_gated_anthropic_stream(
                 let continuation_prompt = build_continuation_prompt(
                     &rendered_prompt,
                     &gate.accumulated_reasoning,
-                    &state.config.escape_text,
+                    escape_text,
                 );
-                generated_tokens += estimate_delta_tokens(&state.config.escape_text);
+                generated_tokens += estimate_delta_tokens(escape_text);
                 let comp_body = build_completion_body(
                     &model,
                     &continuation_prompt,
@@ -1131,6 +1132,7 @@ async fn run_gated_anthropic_stream(
         }
     }
     if should_log_trace {
+        let has_tools = tools.is_some();
         let record = TraceRecord::new(
             model,
             state.config.upstream.clone(),
@@ -1148,7 +1150,7 @@ async fn run_gated_anthropic_stream(
             interventions,
             gate.accumulated_reasoning,
             if gate.triggered {
-                Some(state.config.escape_text.clone())
+                Some(state.config.escape_text_for(has_tools).to_string())
             } else {
                 None
             },
@@ -1266,6 +1268,7 @@ mod tests {
             dynamic_budget: true,
             no_dynamic_budget: false,
             escape_text: "I have already verified this step. Now I will finalize.\n</think>\n".to_string(),
+            escape_text_tools: "I have thought enough. Now I will invoke the next tool.\n</think>\n".to_string(),
             escape_max_tokens: 1024,
             log_path: log_path.clone(),
             log_all: false,
@@ -1376,6 +1379,7 @@ mod tests {
     async fn mock_completions_escape_bare_fn(axum::Json(body): axum::Json<Value>) -> Response {
         let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap();
         assert!(prompt.contains("</think>\n"));
+        assert!(prompt.contains("Now I will invoke the next tool."));
         // Simulate Splash /v1/completions stripping <tool_call> and </tool_call> special tokens
         let chunks = [
             json!({"choices": [{"text": "Running check:\n<function=Bash>\n"}]}),
@@ -1441,6 +1445,8 @@ mod tests {
             dynamic_budget: true,
             no_dynamic_budget: false,
             escape_text: "I have already verified this step. Now I will finalize.\n</think>\n"
+                .to_string(),
+            escape_text_tools: "I have thought enough. Now I will invoke the next tool.\n</think>\n"
                 .to_string(),
             escape_max_tokens: 1024,
             log_path: log_path.clone(),

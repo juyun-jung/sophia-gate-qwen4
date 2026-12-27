@@ -187,6 +187,14 @@ pub struct Config {
     )]
     pub escape_text: String,
 
+    /// Continuation prefill injected on Hard Escape when the request declares tools (agentic turns)
+    #[arg(
+        long,
+        env = "SOPHIA_ESCAPE_TEXT_TOOLS",
+        default_value = "I have thought enough about this step. Now I will immediately invoke the next tool call or take the next concrete action to continue the task.\n</think>\n"
+    )]
+    pub escape_text_tools: String,
+
     /// Default max_tokens used for /v1/completions continuation when the client omits max_tokens
     #[arg(long, env = "SOPHIA_ESCAPE_MAX_TOKENS", default_value_t = 4096)]
     pub escape_max_tokens: u64,
@@ -255,5 +263,13 @@ impl Config {
 
     pub fn verifier_enabled(&self) -> bool {
         self.verifier && !self.no_verifier
+    }
+
+    pub fn escape_text_for(&self, has_tools: bool) -> &str {
+        if has_tools {
+            &self.escape_text_tools
+        } else {
+            &self.escape_text
+        }
     }
 }

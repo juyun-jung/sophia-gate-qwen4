@@ -1243,11 +1243,12 @@ async fn run_gated_stream(
                     blocks = gate.blocks.len(),
                     "hard escape triggered; closing </think> and finalizing"
                 );
+                let escape_text = state.config.escape_text_for(tools.is_some());
                 interventions.push(reason_to_event(
                     "hard_escape",
                     &reason,
                     trigger_char_offset,
-                    state.config.escape_text.clone(),
+                    escape_text.to_string(),
                 ));
 
                 let notice = format!(
@@ -1269,9 +1270,9 @@ async fn run_gated_stream(
                 let continuation_prompt = build_continuation_prompt(
                     &rendered_prompt,
                     &gate.accumulated_reasoning,
-                    &state.config.escape_text,
+                    escape_text,
                 );
-                generated_tokens += estimate_delta_tokens(&state.config.escape_text);
+                generated_tokens += estimate_delta_tokens(escape_text);
 
                 // Keep original presence_penalty for final answer generation
                 let comp_body = build_completion_body(
@@ -1425,6 +1426,7 @@ async fn run_gated_stream(
         }
     }
     if should_log_trace {
+        let has_tools = tools.is_some();
         let record = TraceRecord::new(
             model,
             state.config.upstream.clone(),
@@ -1442,7 +1444,7 @@ async fn run_gated_stream(
             interventions,
             gate.accumulated_reasoning,
             if gate.triggered {
-                Some(state.config.escape_text.clone())
+                Some(state.config.escape_text_for(has_tools).to_string())
             } else {
                 None
             },
@@ -1735,6 +1737,8 @@ mod tests {
             dynamic_budget: true,
             no_dynamic_budget: false,
             escape_text: "I have already verified this step. Now I will finalize.\n</think>\n"
+                .to_string(),
+            escape_text_tools: "I have thought enough. Now I will invoke the next tool.\n</think>\n"
                 .to_string(),
             escape_max_tokens: 1024,
             log_path,
