@@ -25,19 +25,6 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 
 ---
 
-## Critical Bug Fixes (`v2.6` → `v2.7`)
-
-> **Honest notice:** The previous release (`v2.6`) had **critical bugs** affecting Splash-backed runs and long coding traces. If you were running `v2.6`, please upgrade and rebuild:
-
-1. **Broken Soft Pivot on Splash (`/v1/completions` stripped `</think>`):**
-   Splash's `/v1/completions` endpoint decodes with `skip_special_tokens=True` and strips Qwen4's `</think>` special token. With the old default (`--max-pivots 1`), any turn that finished after a Soft Pivot lost its `</think>` boundary — trapping 100% of the final response (and tool calls) inside `reasoning_content` / `thinking` with empty `content`, and occasionally triggering a false Hard Escape mid-final-answer. **Fix:** Default `--max-pivots` is now **`0`** (direct Hard Escape, where `sophia-gate` explicitly inserts `</think>`). Pass `--max-pivots 1` only on upstreams that preserve `</think>`.
-2. **Broken tool calls on Splash Hard Escape (`<tool_call>` stripped):**
-   Splash `/v1/completions` also strips `<tool_call>` and `</tool_call>` special tokens, leaving Qwen XML `<function=NAME>...</function>` blocks unparsed as plain text in `v2.6`. **Fix:** `src/tool_parser.rs` now parses bare `<function=...>` blocks whitelisted against the request's declared tool names (wrapped `<tool_call>` takes precedence; undeclared tags pass through as plain text).
-3. **High false-positive rate on long coding traces:**
-   Unbounded `verifier_hits` accumulation across long traces, `SafetyNet` streak4 overriding low DeBERTa probabilities (`p < 0.15`), overly broad `answer_convergence` matching sample test-case checks (e.g., `"But actual answer is 4"`), and code-drafting edits triggering loop hits all caused premature cutoffs. **Fix:** Sliding-window `--verifier-hit-window 30`, `safetynet_min_prob` guard on streak4, strict final-answer markers with 15-block expiry, code-drafting `jaccard < 0.85` guard, and `v2.7` retraining.
-
----
-
 ## Included Model (`v2.7` INT8 ONNX)
 
 Located at [`models/deberta-v3-loop-v25/`](models/deberta-v3-loop-v25/) *(the `v25` directory and `retrain_v25.py` script names are retained for backwards compatibility)*:
