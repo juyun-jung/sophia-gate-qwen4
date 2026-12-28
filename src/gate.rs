@@ -467,19 +467,89 @@ impl TwoStageGate {
         self.drain_pending_blocks(embedder, verifier)
     }
 
+    /// Return whether every code-bearing block in `start_idx..=end_idx` is a near-verbatim
+    /// repeat (`token_jaccard >= 0.85`) of an earlier block before `start_idx`.
+    fn is_verbatim_code_repeat(&self, start_idx: usize, end_idx: usize) -> bool {
+        if start_idx >= self.block_details.len() {
+            return false;
+        }
+        let end = end_idx.min(self.block_details.len() - 1);
+        let win_start = start_idx.saturating_sub(self.opts.history_window);
+        let mut checked_any = false;
+        for k in start_idx..=end {
+            let b = &self.block_details[k];
+            if !b.text.contains("```") && !is_code_block(&b.text) {
+                continue;
+            }
+            checked_any = true;
+            let matched_prev = b
+                .matched_block
+                .filter(|&m| m < start_idx)
+                .map(|m| token_jaccard(&self.block_details[m].text, &b.text) >= 0.85)
+                .unwrap_or(false)
+                || (win_start..start_idx)
+                    .any(|m| token_jaccard(&self.block_details[m].text, &b.text) >= 0.85);
+            if !matched_prev {
+                return false;
+            }
+        }
+        checked_any
+    }
+
     /// Return the reasoning prefix to keep in the KV cache when a HardEscape fires.
     ///
     /// For loop-based escapes (`VerifierLoop` / `SemanticLoop`), rolls back to just before
     /// the first hit / repeated block so the poisoned repetition loop is excised from the
-    /// continuation prompt while preserving Splash's prefix KV cache hit. Never mutates
-    /// `self.accumulated_reasoning` so full trace logs remain intact.
+    /// continuation prompt while preserving Splash's prefix KV cache hit. For `VerifierLoop`,
+    /// preserves newly drafted/modified fenced code blocks that close at or after the first hit
+    /// (cutting at the first verifier hit strictly after the closing fence), never cuts inside
+    /// an unclosed fence, and ignores verbatim copy-paste code loops (`token_jaccard >= 0.85`).
+    /// Never mutates `self.accumulated_reasoning` so full trace logs remain intact.
     pub fn reasoning_for_hard_escape(&self, reason: &TriggerReason) -> &str {
         let cut_block_idx = match reason {
-            TriggerReason::VerifierLoop { matched_block, .. } => self
-                .verifier_hit_indices
-                .front()
-                .copied()
-                .unwrap_or_else(|| matched_block.saturating_add(1)),
+            TriggerReason::VerifierLoop { matched_block, .. } => {
+                let first_hit = self
+                    .verifier_hit_indices
+                    .front()
+                    .copied()
+                    .unwrap_or_else(|| matched_block.saturating_add(1));
+                let mut in_fence = false;
+                let mut span_start: Option<usize> = None;
+                let mut fence_start_at_block: Vec<Option<usize>> =
+                    Vec::with_capacity(self.block_details.len());
+                let mut last_valid_code_end: Option<usize> = None;
+                for (idx, b) in self.block_details.iter().enumerate() {
+                    fence_start_at_block.push(if in_fence { span_start } else { None });
+                    for line in b.text.lines() {
+                        if line.trim_start().starts_with("```") {
+                            if !in_fence {
+                                in_fence = true;
+                                span_start = Some(idx);
+                            } else {
+                                in_fence = false;
+                                let s_idx = span_start.take().unwrap_or(idx);
+                                if idx >= first_hit && !self.is_verbatim_code_repeat(s_idx, idx) {
+                                    last_valid_code_end = Some(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut cut = first_hit;
+                if let Some(code_end) = last_valid_code_end {
+                    cut = self
+                        .verifier_hit_indices
+                        .iter()
+                        .find(|&&h| h > code_end)
+                        .copied()
+                        .unwrap_or_else(|| code_end.saturating_add(1));
+                }
+                // Never cut inside an open/unclosed code fence; snap back to its opening block.
+                if let Some(Some(open_s)) = fence_start_at_block.get(cut).copied() {
+                    cut = open_s;
+                }
+                cut
+            }
             TriggerReason::SemanticLoop { matched_block, .. } => matched_block.saturating_add(1),
             TriggerReason::AnswerConvergence { .. }
             | TriggerReason::ThinkingBudgetExhausted { .. } => {
@@ -2532,5 +2602,146 @@ mod tests {
         // 5. Reset clears state cleanly after a ToolCall
         g.reset();
         assert!(!g.push_content(smt_cycle));
+    }
+
+    fn count_fence_lines(text: &str) -> usize {
+        text.lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count()
+    }
+
+    fn make_gate_with_blocks(
+        blocks: &[&str],
+        hit_indices: &[usize],
+        matched: &[(usize, usize)],
+    ) -> TwoStageGate {
+        let mut gate = TwoStageGate::new(GateOptions {
+            history_window: 25,
+            ..GateOptions::default()
+        });
+        let mut full = String::new();
+        for (idx, text) in blocks.iter().enumerate() {
+            let char_offset = full.chars().count();
+            full.push_str(text);
+            let matched_block = matched
+                .iter()
+                .find(|&&(b, _)| b == idx)
+                .map(|&(_, m)| m);
+            gate.block_details.push(BlockMeta {
+                index: idx,
+                char_offset,
+                split_marker: None,
+                max_similarity: None,
+                matched_block,
+                extracted_answer: None,
+                verifier_prob: None,
+                text: (*text).to_string(),
+            });
+            gate.blocks.push((*text).to_string());
+        }
+        gate.accumulated_chars = full.chars().count();
+        gate.accumulated_reasoning = full;
+        gate.verifier_hit_indices = hit_indices.iter().copied().collect();
+        gate.verifier_hits = gate.verifier_hit_indices.len();
+        gate
+    }
+
+    #[test]
+    fn reasoning_for_hard_escape_preserves_new_multiline_code_draft_and_cuts_at_next_hit() {
+        let blocks = [
+            "Initial plan: implement an exact solver for the Lagarias inequality.\n",
+            "Actually, let me double-check the divisor bound again before coding.\n",
+            "```python\ndef divisor_sum(n: int) -> int:\n    total = 0\n",
+            "    for d in range(1, int(n ** 0.5) + 1):\n        if n % d == 0:\n            total += d\n",
+            "    return total\n```\n",
+            "Wait, maybe I should re-verify n=12 and the harmonic sum bound again.\n",
+            "Wait, maybe I should re-verify n=12 and the harmonic sum bound again.\n",
+        ];
+        // Hit at b1 (first_hit), intermediate hit at b3 (inside open fence), trailing hit at b5.
+        let gate = make_gate_with_blocks(&blocks, &[1, 3, 5], &[(5, 1)]);
+        let reason = TriggerReason::VerifierLoop {
+            verifier_prob: 0.91,
+            similarity: 0.88,
+            revisit: 3,
+            matched_block: 1,
+            hits: 3,
+            safety_net: false,
+            trigger_marker: None,
+        };
+        let kept = gate.reasoning_for_hard_escape(&reason);
+        assert!(kept.contains("def divisor_sum(n: int) -> int:"));
+        assert!(kept.contains("return total\n```\n"));
+        assert!(!kept.contains("re-verify n=12"));
+        assert_eq!(count_fence_lines(kept), 2);
+        assert_eq!(kept.chars().count(), gate.block_details[5].char_offset);
+    }
+
+    #[test]
+    fn reasoning_for_hard_escape_does_not_preserve_verbatim_code_copy_loop() {
+        let repeated_code = "```python\ndef compute_sigma(n: int) -> int:\n    return sum(d for d in range(1, n + 1) if n % d == 0)\n```\n";
+        let blocks = [
+            "Initial analysis of the sum-of-divisors function and harmonic numbers.\n",
+            repeated_code,
+            "Actually, let me reconsider whether this helper is correct.\n",
+            repeated_code,
+            "Actually, let me reconsider whether this helper is correct again.\n",
+        ];
+        // Verbatim code repeat at b3 matches b1 (jac=1.0 >= 0.85); must roll back to first_hit b2.
+        let gate = make_gate_with_blocks(&blocks, &[2, 3, 4], &[(3, 1), (4, 2)]);
+        let reason = TriggerReason::VerifierLoop {
+            verifier_prob: 0.92,
+            similarity: 0.95,
+            revisit: 3,
+            matched_block: 1,
+            hits: 3,
+            safety_net: false,
+            trigger_marker: None,
+        };
+        let kept = gate.reasoning_for_hard_escape(&reason);
+        assert_eq!(kept.chars().count(), gate.block_details[2].char_offset);
+        assert!(kept.contains("Initial analysis"));
+        assert!(!kept.contains("reconsider whether this helper"));
+        assert_eq!(count_fence_lines(kept), 2);
+    }
+
+    #[test]
+    fn reasoning_for_hard_escape_never_cuts_inside_unclosed_fence() {
+        let blocks = [
+            "Initial reasoning before trying helper implementations.\n",
+            "Actually, let me check the boundary condition again.\n",
+            "```python\ndef helper(a: int, b: int) -> int:\n    return a + b\n```\n",
+            "```python\ndef unfinished_solver(clauses, trail):\n",
+            "    for clause in clauses:\n        if len(clause) == 1:\n            pass\n",
+            "    return trail\n",
+        ];
+        // Valid closed code at b2; next hit at b4 sits inside the unclosed fence opened at b3.
+        let gate = make_gate_with_blocks(&blocks, &[1, 4], &[(4, 1)]);
+        let reason = TriggerReason::VerifierLoop {
+            verifier_prob: 0.90,
+            similarity: 0.86,
+            revisit: 2,
+            matched_block: 1,
+            hits: 2,
+            safety_net: false,
+            trigger_marker: None,
+        };
+        let kept = gate.reasoning_for_hard_escape(&reason);
+        assert!(kept.contains("def helper(a: int, b: int) -> int:"));
+        assert!(!kept.contains("unfinished_solver"));
+        assert_eq!(count_fence_lines(kept) % 2, 0);
+        assert_eq!(kept.chars().count(), gate.block_details[3].char_offset);
+
+        // Also check when there is NO valid closed code block and first_hit itself is inside an unclosed fence.
+        let unclosed_blocks = [
+            "Initial setup before drafting the function.\n",
+            "```python\ndef draft_loop(x):\n",
+            "    return x + 1\n",
+            "    # repeating draft logic\n",
+        ];
+        let gate2 = make_gate_with_blocks(&unclosed_blocks, &[2, 3], &[(3, 2)]);
+        let kept2 = gate2.reasoning_for_hard_escape(&reason);
+        assert_eq!(kept2.chars().count(), gate2.block_details[1].char_offset);
+        assert!(!kept2.contains("draft_loop"));
+        assert_eq!(count_fence_lines(kept2) % 2, 0);
     }
 }
