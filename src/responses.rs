@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
-use crate::gate::{GateDecision, GateOptions, TriggerReason, TwoStageGate};
+use crate::gate::{GateDecision, GateOptions, TriggerReason, TwoStageGate, VerbatimLoopGuard};
 use crate::logger::{
     append_hard_pairs, append_trace, live_emit, write_live_state_atomic, InterventionEvent,
     LoggedToolCall, TraceRecord,
@@ -1491,9 +1491,19 @@ async fn run_gated_responses_stream(
                     break 'intervene;
                 }
 
+                let reasoning_for_escape = gate.reasoning_for_hard_escape(&reason);
+                if reasoning_for_escape.len() < gate.accumulated_reasoning.len() {
+                    info!(
+                        model = %model,
+                        api = "responses",
+                        kept_bytes = reasoning_for_escape.len(),
+                        orig_bytes = gate.accumulated_reasoning.len(),
+                        "KV rollback excised loop tail before HardEscape"
+                    );
+                }
                 let continuation_prompt = build_continuation_prompt(
                     &rendered_prompt.prompt,
-                    &gate.accumulated_reasoning,
+                    reasoning_for_escape,
                     escape_text,
                 );
                 let resolved_prompt = resolve_completion_prompt(
@@ -1538,11 +1548,13 @@ async fn run_gated_responses_stream(
                 };
 
                 let mut parser = ToolCallStreamParser::with_tools(oai_tools.as_ref());
+                let mut verbatim_guard = VerbatimLoopGuard::new();
+                let mut verbatim_stopped = false;
                 let mut comp_sse_buf: Vec<u8> = Vec::new();
                 let mut comp_stream = comp_resp.bytes_stream();
                 let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(2));
                 keepalive.tick().await;
-                loop {
+                'comp_loop: loop {
                     let item = tokio::select! {
                         next = comp_stream.next() => match next {
                             Some(it) => it,
@@ -1581,31 +1593,62 @@ async fn run_gated_responses_stream(
                         keepalive.reset();
                         generated_tokens += estimate_delta_tokens(piece);
                         let events = parser.push(piece);
-                        if !em
-                            .emit_parsed_events(
-                                events,
-                                &tx,
-                                &tool_meta,
-                                &mut escaped_content,
-                                &mut escaped_tool_calls,
-                            )
-                            .await
+                        let mut to_emit = Vec::with_capacity(events.len());
+                        for ev in events {
+                            match ev {
+                                ParsedEvent::ToolCall { .. } => {
+                                    verbatim_guard.reset();
+                                    to_emit.push(ev);
+                                }
+                                ParsedEvent::Content(ref text) => {
+                                    if verbatim_guard.push_content(text) {
+                                        verbatim_stopped = true;
+                                        break;
+                                    }
+                                    to_emit.push(ev);
+                                }
+                            }
+                        }
+                        if !to_emit.is_empty()
+                            && !em
+                                .emit_parsed_events(
+                                    to_emit,
+                                    &tx,
+                                    &tool_meta,
+                                    &mut escaped_content,
+                                    &mut escaped_tool_calls,
+                                )
+                                .await
                         {
                             client_aborted = true;
                             break 'intervene;
                         }
+                        if verbatim_stopped {
+                            warn!(
+                                model = %model,
+                                api = "responses",
+                                "post-escape content verbatim loop detected; stopping stream"
+                            );
+                            live_emit(
+                                &state.live_tx,
+                                "\n[sophia-gate: post-escape content verbatim loop stopped]\n",
+                            );
+                            break 'comp_loop;
+                        }
                     }
                 }
-                let remaining = parser.flush();
-                let _ = em
-                    .emit_parsed_events(
-                        remaining,
-                        &tx,
-                        &tool_meta,
-                        &mut escaped_content,
-                        &mut escaped_tool_calls,
-                    )
-                    .await;
+                if !verbatim_stopped {
+                    let remaining = parser.flush();
+                    let _ = em
+                        .emit_parsed_events(
+                            remaining,
+                            &tx,
+                            &tool_meta,
+                            &mut escaped_content,
+                            &mut escaped_tool_calls,
+                        )
+                        .await;
+                }
                 em.emit_completed(
                     &tx,
                     prompt_tokens,

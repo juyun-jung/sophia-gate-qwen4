@@ -467,6 +467,42 @@ impl TwoStageGate {
         self.drain_pending_blocks(embedder, verifier)
     }
 
+    /// Return the reasoning prefix to keep in the KV cache when a HardEscape fires.
+    ///
+    /// For loop-based escapes (`VerifierLoop` / `SemanticLoop`), rolls back to just before
+    /// the first hit / repeated block so the poisoned repetition loop is excised from the
+    /// continuation prompt while preserving Splash's prefix KV cache hit. Never mutates
+    /// `self.accumulated_reasoning` so full trace logs remain intact.
+    pub fn reasoning_for_hard_escape(&self, reason: &TriggerReason) -> &str {
+        let cut_block_idx = match reason {
+            TriggerReason::VerifierLoop { matched_block, .. } => self
+                .verifier_hit_indices
+                .front()
+                .copied()
+                .unwrap_or_else(|| matched_block.saturating_add(1)),
+            TriggerReason::SemanticLoop { matched_block, .. } => matched_block.saturating_add(1),
+            TriggerReason::AnswerConvergence { .. }
+            | TriggerReason::ThinkingBudgetExhausted { .. } => {
+                return &self.accumulated_reasoning;
+            }
+        };
+        if cut_block_idx == 0 {
+            return &self.accumulated_reasoning;
+        }
+        let Some(char_offset) = self.block_details.get(cut_block_idx).map(|b| b.char_offset) else {
+            return &self.accumulated_reasoning;
+        };
+        if char_offset == 0 {
+            return &self.accumulated_reasoning;
+        }
+        if let Some((byte_idx, _)) = self.accumulated_reasoning.char_indices().nth(char_offset) {
+            if byte_idx > 0 && byte_idx < self.accumulated_reasoning.len() {
+                return &self.accumulated_reasoning[..byte_idx];
+            }
+        }
+        &self.accumulated_reasoning
+    }
+
     /// Return all finalized block texts plus any trailing unclosed block for logging.
     pub fn finalize_blocks_for_log(&self) -> Vec<String> {
         let mut out = self.blocks.clone();
@@ -862,6 +898,210 @@ impl TwoStageGate {
         }
 
         GateDecision::Continue
+    }
+}
+
+/// Post-`HardEscape` ultra-conservative verbatim suffix loop guard for `ParsedEvent::Content` ONLY.
+///
+/// Guarantees zero interference with fenced code blocks, code-like snippets, or tool calls:
+/// - Skips everything inside ```` ``` ```` fences (including fences split across SSE chunks).
+/// - Refuses to fire if the prose buffer looks like code, JSON, or XML tool markup.
+/// - Resets immediately whenever a `ParsedEvent::ToolCall` is emitted.
+#[derive(Debug, Default, Clone)]
+pub struct VerbatimLoopGuard {
+    in_code_fence: bool,
+    line_buf: String,
+    norm_prose: String,
+    raw_prose: String,
+    triggered: bool,
+}
+
+impl VerbatimLoopGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.in_code_fence = false;
+        self.line_buf.clear();
+        self.norm_prose.clear();
+        self.raw_prose.clear();
+        self.triggered = false;
+    }
+
+    fn trim_raw_bytes(s: &mut String, max_bytes: usize) {
+        if s.len() <= max_bytes {
+            return;
+        }
+        let mut drop_to = s.len() - max_bytes;
+        while drop_to < s.len() && !s.is_char_boundary(drop_to) {
+            drop_to += 1;
+        }
+        s.drain(..drop_to);
+    }
+
+    fn trim_norm_chars(s: &mut String, max_chars: usize) {
+        let cnt = s.chars().count();
+        if cnt <= max_chars {
+            return;
+        }
+        let drop_n = cnt - max_chars;
+        if let Some((b, _)) = s.char_indices().nth(drop_n) {
+            s.drain(..b);
+        }
+    }
+
+    fn append_norm_ws(dst: &mut String, src: &str) {
+        for word in src.split_whitespace() {
+            if !dst.is_empty() {
+                dst.push(' ');
+            }
+            dst.push_str(word);
+        }
+    }
+
+    fn looks_like_code_or_markup(raw: &str) -> bool {
+        if is_code_block(raw) {
+            return true;
+        }
+        const MARKERS: &[&str] = &[
+            "```",
+            "<tool_call",
+            "<function=",
+            "</function>",
+            "<parameter=",
+        ];
+        if MARKERS.iter().any(|m| raw.contains(m)) {
+            return true;
+        }
+        let mut codeish_lines = 0usize;
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let indented = line.starts_with("    ") || line.starts_with('\t');
+            let t = line.trim();
+            let punct = t.starts_with('{')
+                || t.starts_with('}')
+                || t.ends_with('{')
+                || t.ends_with('}')
+                || t.ends_with(");")
+                || t.ends_with("],")
+                || t.ends_with("\",");
+            if indented || punct {
+                codeish_lines += 1;
+                if codeish_lines >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_verbatim_loop(norm: &str, raw: &str) -> bool {
+        const NEEDLE_CHARS: usize = 160;
+        const SHORT_MIN: usize = 40;
+        const SHORT_MAX: usize = 159;
+
+        if Self::looks_like_code_or_markup(raw) {
+            return false;
+        }
+
+        let norm_chars = norm.chars().count();
+        // Condition A: long-cycle exact repeat (>= 160 normalized chars reappearing earlier)
+        if norm_chars >= 2 * NEEDLE_CHARS {
+            let split_at = norm_chars - NEEDLE_CHARS;
+            if let Some((split_byte, _)) = norm.char_indices().nth(split_at) {
+                let prefix = &norm[..split_byte];
+                let needle = &norm[split_byte..];
+                if prefix.contains(needle) {
+                    return true;
+                }
+            }
+        }
+
+        // Condition B: short-cycle 3x strictly consecutive repeat (period 40..=159 chars)
+        let tail_start = norm_chars.saturating_sub(3 * (SHORT_MAX + 1));
+        let mut tail: Vec<char> = if tail_start > 0 {
+            norm.chars().skip(tail_start).collect()
+        } else {
+            norm.chars().collect()
+        };
+        if !matches!(tail.last(), Some(' ')) {
+            tail.push(' ');
+        }
+        let n = tail.len();
+        if n >= 3 * SHORT_MIN {
+            let max_p = (n / 3).min(SHORT_MAX);
+            for p in SHORT_MIN..=max_p {
+                if tail[n - p..] == tail[n - 2 * p..n - p]
+                    && tail[n - 2 * p..n - p] == tail[n - 3 * p..n - 2 * p]
+                {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    fn commit_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            self.in_code_fence = !self.in_code_fence;
+            self.norm_prose.clear();
+            self.raw_prose.clear();
+            return false;
+        }
+        if self.in_code_fence {
+            return false;
+        }
+        self.raw_prose.push_str(line);
+        Self::trim_raw_bytes(&mut self.raw_prose, 8192);
+        Self::append_norm_ws(&mut self.norm_prose, line);
+        Self::trim_norm_chars(&mut self.norm_prose, 16384);
+
+        if Self::has_verbatim_loop(&self.norm_prose, &self.raw_prose) {
+            self.triggered = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn push_content(&mut self, delta: &str) -> bool {
+        if self.triggered || delta.is_empty() {
+            return self.triggered;
+        }
+        let mut rest = delta;
+        while let Some(nl) = rest.find('\n') {
+            let mut full_line = std::mem::take(&mut self.line_buf);
+            full_line.push_str(&rest[..=nl]);
+            if self.commit_line(&full_line) {
+                return true;
+            }
+            rest = &rest[nl + 1..];
+        }
+        if !rest.is_empty() {
+            self.line_buf.push_str(rest);
+        }
+
+        // Also check partial trailing prose (unless inside a fence or possibly starting a fence)
+        if !self.in_code_fence
+            && !self.line_buf.is_empty()
+            && !self.line_buf.trim_start().starts_with('`')
+        {
+            let mut tent_raw = self.raw_prose.clone();
+            tent_raw.push_str(&self.line_buf);
+            Self::trim_raw_bytes(&mut tent_raw, 8192);
+            let mut tent_norm = self.norm_prose.clone();
+            Self::append_norm_ws(&mut tent_norm, &self.line_buf);
+            Self::trim_norm_chars(&mut tent_norm, 16384);
+            if Self::has_verbatim_loop(&tent_norm, &tent_raw) {
+                self.triggered = true;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2182,5 +2422,115 @@ mod tests {
             }
         }
         assert!(escaped, "expected action-paralysis loop to reach verifier and trigger HardEscape");
+    }
+
+    #[test]
+    fn reasoning_for_hard_escape_rolls_back_to_first_verifier_hit() {
+        let embedder = HeuristicEmbedder::new();
+        // Hits on verifier calls 1, 2, 3 -> HardEscape at 3rd hit; rollback must cut at 1st hit block.
+        let verifier = SeqVerifier::new(vec![0.90; 10]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            history_window: 25,
+            stage1_sim_threshold: 0.82,
+            stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.20,
+            verifier_hard_hits: 3,
+            early_hard_hits_blocks: 0,
+            min_blocks_before_hard: 0,
+            max_pivots: 0,
+            answer_convergence_trigger: 0,
+            ..GateOptions::default()
+        });
+        let intro = "초기 정상 추론 블록입니다. Lagarias 조건을 먼저 정리하고 n=12 사례를 계산해 봅시다.\n";
+        let loop_blk = "Actually, let me reconsider: maybe sigma(n) <= H_n + e^{H_n} fails at n=12 again and again.\n";
+        let _ = gate.push_reasoning_with_verifier(intro, &embedder, Some(&verifier));
+        let mut escape_reason = None;
+        for _ in 0..8 {
+            if let GateDecision::HardEscape { reason, .. } =
+                gate.push_reasoning_with_verifier(loop_blk, &embedder, Some(&verifier))
+            {
+                escape_reason = Some(reason);
+                break;
+            }
+        }
+        let reason = escape_reason.expect("expected HardEscape");
+        let kept = gate.reasoning_for_hard_escape(&reason);
+        assert!(kept.starts_with(intro));
+        assert!(kept.len() < gate.accumulated_reasoning.len());
+        let first_hit_idx = *gate.verifier_hit_indices.front().expect("first hit recorded");
+        let expected_chars = gate.block_details[first_hit_idx].char_offset;
+        assert_eq!(kept.chars().count(), expected_chars);
+        // Full accumulated_reasoning stays untouched for logging.
+        assert!(gate.accumulated_reasoning.len() > kept.len());
+
+        // AnswerConvergence must NOT roll back.
+        let conv = TriggerReason::AnswerConvergence {
+            answer: "42".to_string(),
+            streak: 3,
+            trigger_marker: None,
+        };
+        assert_eq!(gate.reasoning_for_hard_escape(&conv), gate.accumulated_reasoning.as_str());
+    }
+
+    #[test]
+    fn verbatim_loop_guard_catches_prose_loops_and_never_flags_code_or_tools() {
+        // 1. Exact [2, -3] SMT prose loop must trigger on cycle 2
+        let smt_cycle = concat!(
+            "But then the clause is [2, -3]. Both unassigned. The unit propagation doesn't propagate.\n\n",
+            "The issue: the clause is binary. After the backjump, both literals are unassigned. The clause is not unit.\n\n",
+            "The fix: the conflict analysis should learn a clause that's unit after the backjump. ",
+            "The standard 1-UIP: the learned clause has the UIP and the literals at or below the UIP's level.\n\n",
+        );
+        let mut g = VerbatimLoopGuard::new();
+        assert!(!g.push_content(smt_cycle), "single occurrence must not trigger");
+        assert!(g.push_content(smt_cycle), "second verbatim cycle must trigger");
+
+        // 2. Short 3x consecutive prose loop triggers
+        let short_p = "Checking the exact same binary clause [2, -3] again without changing anything. ";
+        let mut g2 = VerbatimLoopGuard::new();
+        assert!(!g2.push_content(short_p));
+        assert!(!g2.push_content(short_p));
+        assert!(g2.push_content(short_p));
+
+        // 3. Repeated fenced code blocks (including split fence chunks) NEVER trigger
+        let code_body = concat!(
+            "def solve_unit_prop(clauses, trail, level):\n",
+            "    while True:\n",
+            "        changed = False\n",
+            "        for c in clauses:\n",
+            "            if len(c) == 1:\n",
+            "                changed = True\n",
+            "        if not changed:\n",
+            "            return True\n",
+        );
+        let mut g3 = VerbatimLoopGuard::new();
+        assert!(!g3.push_content("``"));
+        assert!(!g3.push_content("`python\n"));
+        assert!(!g3.push_content(code_body));
+        assert!(!g3.push_content(code_body));
+        assert!(!g3.push_content("```\n"));
+
+        // 4. Un-fenced indented code & tool markup NEVER trigger
+        let mut g4 = VerbatimLoopGuard::new();
+        assert!(!g4.push_content(code_body));
+        assert!(!g4.push_content(code_body));
+
+        let tool_like = concat!(
+            "<function=Write>\n",
+            "<parameter=content>\n",
+            "same long tool parameter payload repeated over and over again for testing zero false positives on tool calls.\n",
+            "same long tool parameter payload repeated over and over again for testing zero false positives on tool calls.\n",
+            "same long tool parameter payload repeated over and over again for testing zero false positives on tool calls.\n",
+            "</function>\n",
+        );
+        let mut g5 = VerbatimLoopGuard::new();
+        assert!(!g5.push_content(tool_like));
+        assert!(!g5.push_content(tool_like));
+
+        // 5. Reset clears state cleanly after a ToolCall
+        g.reset();
+        assert!(!g.push_content(smt_cycle));
     }
 }
