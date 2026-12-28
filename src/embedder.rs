@@ -105,9 +105,9 @@ impl Embedder for HeuristicEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let mut vec = vec![0.0f32; self.dims];
         let normalized: String = text
-            .to_ascii_lowercase()
+            .to_lowercase()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
             .collect();
         let words: Vec<&str> = normalized.split_whitespace().collect();
 

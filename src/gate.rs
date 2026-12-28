@@ -875,9 +875,11 @@ pub fn is_code_block(text: &str) -> bool {
     false
 }
 
-/// Exempt short tool/action transition lines (matching Python `is_short_action`).
+/// Exempt short tool/action transition lines (matching Python `is_short_action`,
+/// plus a tight Korean agentic action pattern for mixed/Korean thinking).
 pub fn is_short_action_block(text: &str) -> bool {
     static ACTION_RE: OnceLock<Regex> = OnceLock::new();
+    static ACTION_KO_RE: OnceLock<Regex> = OnceLock::new();
     let s = text.trim();
     let n = s.chars().count();
     if n < 60 {
@@ -891,6 +893,17 @@ pub fn is_short_action_block(text: &str) -> bool {
             .expect("valid ACTION_RE")
         });
         if re.is_match(s) {
+            return true;
+        }
+    }
+    if n < 80 {
+        let ko_re = ACTION_KO_RE.get_or_init(|| {
+            Regex::new(
+                r"(?:파일|코드|로그|설정|테스트|함수|경로|디렉토리|명령|빌드|에러|오류|출력|결과|상태|스크립트).*(?:읽어|확인해|확인하|살펴|찾아|검색해|실행해|실행하|테스트해|수정해|수정하|열어|점검해|조회해)",
+            )
+            .expect("valid ACTION_KO_RE")
+        });
+        if ko_re.is_match(s) {
             return true;
         }
     }
@@ -950,10 +963,11 @@ pub fn new_num_ratio(matched_text: &str, current_text: &str) -> f32 {
     novel as f32 / cur.len() as f32
 }
 
-/// Lowercased alphanumeric (`[a-z0-9]+`) word-set Jaccard similarity matching Python `token_jaccard`.
+/// Lowercased Unicode alphanumeric (`[\p{L}\p{N}]+`) word-set Jaccard similarity
+/// (preserves English `[a-z0-9]+` behavior while also scoring Korean/Unicode tokens).
 pub fn token_jaccard(a: &str, b: &str) -> f32 {
     static WORD_RE: OnceLock<Regex> = OnceLock::new();
-    let re = WORD_RE.get_or_init(|| Regex::new(r"[a-z0-9]+").expect("valid word regex"));
+    let re = WORD_RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}]+").expect("valid word regex"));
     let al = a.to_lowercase();
     let bl = b.to_lowercase();
     let sa: HashSet<&str> = re.find_iter(&al).map(|m| m.as_str()).collect();
@@ -1963,5 +1977,27 @@ mod tests {
         assert!(s1.hits >= 1);
         assert_eq!(s1.threshold, 4);
         assert!(s1.last_prob.is_some());
+    }
+
+    #[test]
+    fn supports_korean_token_jaccard_and_short_action_blocks() {
+        let a = "데이터베이스 커넥션 풀 설정을 확인하고 마이그레이션 스크립트를 점검하자";
+        let b = "데이터베이스 커넥션 풀 설정을 다시 확인하고 타임아웃을 점검하자";
+        let c = "프론트엔드 상태표시줄 색상을 초록색에서 노란색으로 바꾸는 패치";
+        assert!((token_jaccard(a, a) - 1.0).abs() < 1e-6);
+        assert!(token_jaccard(a, b) > 0.3, "similar Korean sentences should have non-zero Jaccard");
+        assert!(token_jaccard(a, b) > token_jaccard(a, c));
+        assert!((token_jaccard("Check foo_123 bar", "check foo_123 baz") - 0.6).abs() < 1e-6);
+
+        // Short Korean tool/file action transition (>= 60 chars, < 80 chars) is exempted
+        let ko_action = "잠깐만, 현재 리포지토리의 전체 설정 파일과 최근 실행 로그 상태를 먼저 천천히 확인해보고 다음 단계로 넘어가자.";
+        let len = ko_action.chars().count();
+        assert!((60..80).contains(&len), "expected len in 60..80, got {len}");
+        assert!(is_short_action_block(ko_action));
+
+        // Pure Korean math/logic reasoning loop (>= 60 chars) is NOT exempted
+        let ko_loop = "만약 x가 2이면 분모가 0이 되므로 조건이 모순되고, 다시 계산해봐도 같은 방정식이 계속 성립하지 않는다.";
+        assert!(ko_loop.chars().count() >= 60);
+        assert!(!is_short_action_block(ko_loop));
     }
 }
