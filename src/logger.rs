@@ -75,6 +75,12 @@ pub struct TraceRecord {
     pub escape_text: Option<String>,
     pub escaped_content: String,
     pub escaped_tool_calls: Vec<LoggedToolCall>,
+    /// Sampling parameters the client actually sent, so the effective
+    /// temperature of each turn can be verified after the fact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
 }
 
 impl TraceRecord {
@@ -98,6 +104,8 @@ impl TraceRecord {
         escape_text: Option<String>,
         escaped_content: String,
         escaped_tool_calls: Vec<LoggedToolCall>,
+        temperature: Option<f64>,
+        top_p: Option<f64>,
     ) -> Self {
         Self {
             timestamp: Utc::now().to_rfc3339(),
@@ -119,6 +127,8 @@ impl TraceRecord {
             escape_text,
             escaped_content,
             escaped_tool_calls,
+            temperature,
+            top_p,
         }
     }
 }
@@ -300,6 +310,11 @@ pub fn live_emit(tx: &Option<tokio::sync::mpsc::Sender<String>>, text: &str) {
 
 /// Atomic JSON snapshot of current thinking blocks & verifier hits
 /// consumed by Claude Code's 1s-refresh statusline.
+///
+/// `updated_at` is stamped on every state change (each scored block), so the
+/// statusline must not use it for display. The two `*_at` fields carry the
+/// actual event times: `last_hit_at` when a verifier hit is recorded, and
+/// `last_hard_escape_at` when a hard escape fires.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LiveStateSnapshot {
     pub active: bool,
@@ -310,6 +325,12 @@ pub struct LiveStateSnapshot {
     pub last_prob: Option<f32>,
     pub triggered: bool,
     pub updated_at: u64,
+    /// Unix seconds of the most recent verifier hit; absent until the first hit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_hit_at: Option<u64>,
+    /// Unix seconds of the most recent hard escape; absent until one fires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_hard_escape_at: Option<u64>,
 }
 
 pub async fn write_live_state_atomic(path: &Path, snapshot: &LiveStateSnapshot) -> Result<()> {
@@ -393,6 +414,8 @@ mod tests {
             last_prob: Some(0.63),
             triggered: false,
             updated_at: 1_700_000_000,
+            last_hit_at: Some(1_699_999_900),
+            last_hard_escape_at: None,
         };
         write_live_state_atomic(&path, &snap).await.unwrap();
         let bytes = tokio::fs::read(&path).await.unwrap();

@@ -970,6 +970,8 @@ async fn run_gated_anthropic_stream(
                     None,
                     String::new(),
                     Vec::new(),
+                    request_body.get("temperature").and_then(|v| v.as_f64()),
+                    request_body.get("top_p").and_then(|v| v.as_f64()),
                 );
                 if let Err(e) = append_trace(&state.config.log_path, &record).await {
                     warn!("failed to append trace log: {e}");
@@ -1164,7 +1166,7 @@ async fn run_gated_anthropic_stream(
                             }
                             if let Some(budget) = thinking_budget {
                                 if reasoning_tokens >= budget {
-                                    gate.triggered = true;
+                                    gate.note_hard_escape();
                                     pending_decision = Some(GateDecision::HardEscape {
                                         reason: TriggerReason::ThinkingBudgetExhausted {
                                             tokens_used: reasoning_tokens,
@@ -1421,6 +1423,8 @@ async fn run_gated_anthropic_stream(
             },
             escaped_content,
             escaped_tool_calls,
+            request_body.get("temperature").and_then(|v| v.as_f64()),
+            request_body.get("top_p").and_then(|v| v.as_f64()),
         );
         if let Err(e) = append_trace(&state.config.log_path, &record).await {
             warn!("failed to write trace record to {}: {e}", state.config.log_path.display());

@@ -219,6 +219,10 @@ pub struct TwoStageGate {
     pub same_state_streak: usize,
     pub verifier_hits: usize,
     verifier_hit_indices: VecDeque<usize>,
+    /// Unix seconds when the most recent verifier hit was recorded.
+    pub last_hit_at: Option<u64>,
+    /// Unix seconds when the most recent hard escape fired.
+    pub last_hard_escape_at: Option<u64>,
     pub similarities: Vec<f32>,
 
     last_answer: Option<String>,
@@ -235,6 +239,14 @@ impl Default for TwoStageGate {
     fn default() -> Self {
         Self::new(GateOptions::default())
     }
+}
+
+/// Current wall-clock time in whole Unix seconds.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl TwoStageGate {
@@ -259,6 +271,8 @@ impl TwoStageGate {
             same_state_streak: 0,
             verifier_hits: 0,
             verifier_hit_indices: VecDeque::new(),
+            last_hit_at: None,
+            last_hard_escape_at: None,
             similarities: Vec::new(),
             last_answer: None,
             last_answer_block: None,
@@ -281,6 +295,16 @@ impl TwoStageGate {
         self.marker_scan_from = 0;
     }
 
+    /// Mark a hard escape as fired and stamp the moment it happened.
+    ///
+    /// Callers that build a `GateDecision::HardEscape` outside `score_block`
+    /// (e.g. thinking-budget exhaustion) use this so the statusline shows the
+    /// real escape time rather than the latest block-scoring time.
+    pub fn note_hard_escape(&mut self) {
+        self.triggered = true;
+        self.last_hard_escape_at = Some(now_unix_secs());
+    }
+
     /// Append a reasoning delta and report whether a thought-block boundary is ready
     /// for embedding/verification (without running any model inference).
     pub fn push_delta_needs_eval(&mut self, delta: &str) -> bool {
@@ -291,10 +315,14 @@ impl TwoStageGate {
         self.accumulated_chars += delta.chars().count();
         self.current_block.push_str(delta);
 
-        if let Some((pos, _)) = find_next_marker_boundary(&self.current_block, self.marker_scan_from) {
-            if self.current_block[..pos].trim().chars().count() >= self.opts.min_block_chars {
-                return true;
-            }
+        if find_next_valid_marker_boundary(
+            &self.current_block,
+            &mut self.marker_scan_from,
+            self.opts.min_block_chars,
+        )
+        .is_some()
+        {
+            return true;
         } else {
             let mut next_from = self.current_block.len().saturating_sub(80);
             while next_from > 0 && !self.current_block.is_char_boundary(next_from) {
@@ -318,7 +346,11 @@ impl TwoStageGate {
         }
 
         loop {
-            let split = find_next_marker_boundary(&self.current_block, self.marker_scan_from)
+            let split = find_next_valid_marker_boundary(
+                &self.current_block,
+                &mut self.marker_scan_from,
+                self.opts.min_block_chars,
+            )
                 .map(|(pos, marker)| (pos, Some(marker.to_string())))
                 .or_else(|| {
                     let cur_chars = self.current_block.chars().count();
@@ -500,10 +532,6 @@ impl TwoStageGate {
             .iter()
             .rev()
             .find_map(|b| b.verifier_prob);
-        let updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         crate::logger::LiveStateSnapshot {
             active,
             blocks,
@@ -511,7 +539,9 @@ impl TwoStageGate {
             threshold,
             last_prob,
             triggered: self.triggered,
-            updated_at,
+            updated_at: now_unix_secs(),
+            last_hit_at: self.last_hit_at,
+            last_hard_escape_at: self.last_hard_escape_at,
         }
     }
 
@@ -620,7 +650,6 @@ impl TwoStageGate {
             if converged_reason.is_none()
                 && sim >= self.opts.stage1_sim_threshold
                 && rev82_w25 >= self.opts.stage1_revisit_min
-                && !is_short_action_block(&block)
             {
                 let matched_text = self.blocks.get(m_idx).map(|s| s.as_str()).unwrap_or("");
                 let prev2_text = if index >= 2 && index - 2 != m_idx {
@@ -661,6 +690,7 @@ impl TwoStageGate {
                         if !code_draft_exempt && p_loop >= self.opts.verifier_hit_threshold {
                             self.verifier_hit_indices.push_back(index);
                             self.verifier_hits = self.verifier_hit_indices.len();
+                            self.last_hit_at = Some(now_unix_secs());
                             self.pending_hit_notices.push(format!(
                                 "\n[sophia-gate: hit {}/{} b{} p={:.3} sim={:.3} rev={}]\n",
                                 self.verifier_hits, effective_hard_hits, index, p_loop, sim, rev82_w25
@@ -693,7 +723,10 @@ impl TwoStageGate {
                                 trigger_marker: trigger_marker.clone(),
                                 safety_net: !is_hard_hits,
                             };
+                            // Field assignment (not `note_hard_escape`) so the borrow of
+                            // `self.blocks` behind `matched_text` stays valid.
                             self.triggered = true;
+                            self.last_hard_escape_at = Some(now_unix_secs());
                             verifier_decision = Some(GateDecision::HardEscape {
                                 reason,
                                 trigger_char_offset,
@@ -787,7 +820,7 @@ impl TwoStageGate {
 
         // 1) Answer convergence -> immediate Hard Escape
         if let Some(reason) = converged_reason {
-            self.triggered = true;
+            self.note_hard_escape();
             return GateDecision::HardEscape {
                 reason,
                 trigger_char_offset,
@@ -820,7 +853,7 @@ impl TwoStageGate {
                 if index < self.opts.min_blocks_before_hard {
                     return GateDecision::Continue;
                 }
-                self.triggered = true;
+                self.note_hard_escape();
                 return GateDecision::HardEscape {
                     reason,
                     trigger_char_offset,
@@ -870,41 +903,6 @@ pub fn is_code_block(text: &str) -> bool {
             if code_lines >= 3 {
                 return true;
             }
-        }
-    }
-    false
-}
-
-/// Exempt short tool/action transition lines (matching Python `is_short_action`,
-/// plus a tight Korean agentic action pattern for mixed/Korean thinking).
-pub fn is_short_action_block(text: &str) -> bool {
-    static ACTION_RE: OnceLock<Regex> = OnceLock::new();
-    static ACTION_KO_RE: OnceLock<Regex> = OnceLock::new();
-    let s = text.trim();
-    let n = s.chars().count();
-    if n < 60 {
-        return true;
-    }
-    if n < 105 {
-        let re = ACTION_RE.get_or_init(|| {
-            Regex::new(
-                r"(?i)^(?:wait[,.]?\s+|okay[,.]?\s+|ok[,.]?\s+|now[,.]?\s+|first[,.]?\s+|next[,.]?\s+|hmm[,.]?\s+|so[,.]?\s+)*(?:let me|let's|i'll|i will|i should|i need to|we should|we can)\s+(?:read|check|see|inspect|look|verify|open|run|examine|review|find|search|test|try|write|edit|update|list|view|grep|cat|go back and)\b",
-            )
-            .expect("valid ACTION_RE")
-        });
-        if re.is_match(s) {
-            return true;
-        }
-    }
-    if n < 80 {
-        let ko_re = ACTION_KO_RE.get_or_init(|| {
-            Regex::new(
-                r"(?:파일|코드|로그|설정|테스트|함수|경로|디렉토리|명령|빌드|에러|오류|출력|결과|상태|스크립트).*(?:읽어|확인해|확인하|살펴|찾아|검색해|실행해|실행하|테스트해|수정해|수정하|열어|점검해|조회해)",
-            )
-            .expect("valid ACTION_KO_RE")
-        });
-        if ko_re.is_match(s) {
-            return true;
         }
     }
     false
@@ -1028,6 +1026,31 @@ fn find_next_marker_boundary(text: &str, scan_from: usize) -> Option<(usize, &'s
             }
         }
         i += 1;
+    }
+    None
+}
+
+/// Advance `scan_from` past any discourse marker whose prefix is shorter than
+/// `min_block_chars`, returning the first marker boundary that yields a trimmed
+/// block of at least `min_block_chars` characters.
+fn find_next_valid_marker_boundary(
+    text: &str,
+    scan_from: &mut usize,
+    min_block_chars: usize,
+) -> Option<(usize, &'static str)> {
+    loop {
+        let (pos, marker) = find_next_marker_boundary(text, *scan_from)?;
+        if text[..pos].trim().chars().count() >= min_block_chars {
+            return Some((pos, marker));
+        }
+        let mut next = pos.saturating_add(marker.len());
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        if next <= *scan_from {
+            break;
+        }
+        *scan_from = next;
     }
     None
 }
@@ -1833,10 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn action_regex_and_new_num_ratio_behave_accurately() {
-        assert!(is_short_action_block("Let me read the config file."));
-        assert!(is_short_action_block("Wait, let's check src/gate.rs and verify the exact boundary condition."));
-        assert!(!is_short_action_block("Wait, if x equals 2 then the denominator vanishes and this still fails."));
+    fn new_num_ratio_behaves_accurately() {
         assert!((new_num_ratio("x2 = 10 and y = -3.14", "a_1 is 10 and -3.14 and 20!") - (1.0 / 3.0)).abs() < 1e-5);
         assert_eq!(new_num_ratio("no numbers", "still no numbers"), 0.0);
         assert_eq!(new_num_ratio("value 42", "value 42 again"), 0.0);
@@ -1980,7 +2000,85 @@ mod tests {
     }
 
     #[test]
-    fn supports_korean_token_jaccard_and_short_action_blocks() {
+    fn live_snapshot_stamps_hit_and_hard_escape_times_separately() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.40, 0.45]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.25,
+            verifier_hard_hits: 3,
+            early_hard_hits_blocks: 20,
+            min_blocks_before_hard: 0,
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+
+        let before = now_unix_secs();
+        // No hit and no escape yet: both event stamps must stay absent so the
+        // statusline shows no time rather than a per-block timestamp.
+        let s0 = gate.live_snapshot(true);
+        assert_eq!(s0.last_hit_at, None);
+        assert_eq!(s0.last_hard_escape_at, None);
+
+        let base = "I should double check the database connection pool timeout setting carefully before writing code.\n";
+        gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier));
+        gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
+
+        // Warm-up blocks only: still no hit, so no stamp yet.
+        let s_warm = gate.live_snapshot(true);
+        assert_eq!(s_warm.hits, 0);
+        assert_eq!(s_warm.last_hit_at, None);
+
+        gate.push_reasoning_with_verifier(&format!("Actually, {base}"), &embedder, Some(&verifier));
+        gate.push_reasoning_with_verifier("Wait, end.", &embedder, Some(&verifier));
+        gate.take_live_hit_notices();
+
+        // A hit has now been recorded; the stamp must reflect that moment, not
+        // the later snapshot time.
+        let s1 = gate.live_snapshot(true);
+        let hit_at = s1.last_hit_at.expect("a hit was recorded, last_hit_at must be set");
+        assert!(hit_at >= before, "hit stamp must not predate the run");
+        assert!(s1.updated_at >= hit_at);
+
+        // Keep scoring blocks: `updated_at` moves on every state change but the
+        // hit stamp must not.
+        gate.push_reasoning_with_verifier(&format!("Actually, {base}"), &embedder, Some(&verifier));
+        gate.push_reasoning_with_verifier("Wait, end.", &embedder, Some(&verifier));
+        gate.take_live_hit_notices();
+        let s2 = gate.live_snapshot(true);
+        assert_eq!(s2.last_hit_at, Some(hit_at), "hit stamp must not move on unrelated block scoring");
+        assert!(s2.updated_at >= s1.updated_at);
+
+        // Drive it to a hard escape and confirm the escape gets its own stamp.
+        for i in 0..8 {
+            gate.push_reasoning_with_verifier(
+                &format!("Hmm, revisiting the connection pool timeout once more, step {i}."),
+                &embedder,
+                Some(&verifier),
+            );
+            gate.take_live_hit_notices();
+        }
+        let s3 = gate.live_snapshot(true);
+        if gate.triggered {
+            let esc = s3.last_hard_escape_at.expect("hard escape must stamp its own time");
+            assert!(esc >= before);
+            assert_eq!(s3.last_hit_at, Some(hit_at), "hard escape must not overwrite the hit stamp");
+        } else {
+            // Verifier path did not escalate here; the stamp stays absent.
+            assert_eq!(s3.last_hard_escape_at, None);
+        }
+    }
+
+    #[test]
+    fn supports_korean_token_jaccard() {
         let a = "데이터베이스 커넥션 풀 설정을 확인하고 마이그레이션 스크립트를 점검하자";
         let b = "데이터베이스 커넥션 풀 설정을 다시 확인하고 타임아웃을 점검하자";
         let c = "프론트엔드 상태표시줄 색상을 초록색에서 노란색으로 바꾸는 패치";
@@ -1988,16 +2086,101 @@ mod tests {
         assert!(token_jaccard(a, b) > 0.3, "similar Korean sentences should have non-zero Jaccard");
         assert!(token_jaccard(a, b) > token_jaccard(a, c));
         assert!((token_jaccard("Check foo_123 bar", "check foo_123 baz") - 0.6).abs() < 1e-6);
+    }
 
-        // Short Korean tool/file action transition (>= 60 chars, < 80 chars) is exempted
-        let ko_action = "잠깐만, 현재 리포지토리의 전체 설정 파일과 최근 실행 로그 상태를 먼저 천천히 확인해보고 다음 단계로 넘어가자.";
-        let len = ko_action.chars().count();
-        assert!((60..80).contains(&len), "expected len in 60..80, got {len}");
-        assert!(is_short_action_block(ko_action));
+    #[test]
+    fn short_marker_stubs_merge_without_stalling_to_max_block_chars() {
+        let embedder = HeuristicEmbedder::new();
+        let mut gate = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            ..GateOptions::default()
+        });
+        let text = "hmm.\nActually, I think I'm misremembering.\nLet me look it up. I should use WebFetch or just be careful.\nActually — I recall now. Lagarias's criterion is RH <=> sigma(n) <= H_n + e^{H_n}.\nLet me check.\n";
+        let chars: Vec<char> = text.chars().collect();
+        let mut first_emit_total_chars = None;
+        for chunk in chars.chunks(5) {
+            let delta: String = chunk.iter().collect();
+            if gate.push_delta_needs_eval(&delta) {
+                gate.drain_pending_blocks(&embedder, None);
+                if first_emit_total_chars.is_none() && !gate.blocks.is_empty() {
+                    first_emit_total_chars = Some(gate.accumulated_chars);
+                }
+            }
+        }
+        let emitted_at = first_emit_total_chars.expect("expected first block to emit before max_block_chars");
+        assert!(
+            emitted_at < 200,
+            "first block should emit promptly upon valid marker (<200 chars), emitted at {emitted_at}"
+        );
+        assert!(!gate.blocks.is_empty());
+        for b in &gate.blocks {
+            let n = b.trim().chars().count();
+            assert!(n >= 60, "expected emitted block >= 60 chars, got {n}: {b:?}");
+            assert_ne!(b.trim(), "hmm.");
+            assert_ne!(b.trim(), "Let me check.");
+        }
+    }
 
-        // Pure Korean math/logic reasoning loop (>= 60 chars) is NOT exempted
-        let ko_loop = "만약 x가 2이면 분모가 0이 되므로 조건이 모순되고, 다시 계산해봐도 같은 방정식이 계속 성립하지 않는다.";
-        assert!(ko_loop.chars().count() >= 60);
-        assert!(!is_short_action_block(ko_loop));
+    #[test]
+    fn short_marker_chain_over_max_block_chars_never_flushes_tiny_stubs() {
+        let embedder = HeuristicEmbedder::new();
+        let mut gate = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            ..GateOptions::default()
+        });
+        let text = concat!(
+            "hmm.\nLet me recheck.\nLet me check.\n",
+            "Actually, we can analyze the sum of divisors function sigma(n) and compare it against H_n + exp(H_n) * ln(H_n) carefully for composite integers. ",
+            "For n=12, sigma(12) = 1+2+3+4+6+12 = 28 while H_12 is roughly 3.1032, so checking the logarithmic term resolves the apparent violation completely. ",
+            "Let me verify n=6: sigma(6) = 12, H_6 = 2.45, exp(2.45) = 11.588, and ln(2.45) = 0.896 so the bound is comfortably above 12. ",
+            "Wait, let me also check n=1, n=2, and n=3 just to make sure every small case holds without missing any subtle boundary condition.\n",
+            "Hmm, everything checks out for the small composite numbers we tested so far and we can now summarize the exact Lagarias criterion clearly.\n",
+        );
+        assert!(text.chars().count() > 600);
+        gate.push_reasoning_with_verifier(text, &embedder, None);
+        assert!(!gate.blocks.is_empty());
+        for b in &gate.blocks {
+            let n = b.trim().chars().count();
+            assert!(n >= 60, "expected emitted block >= 60 chars, got {n}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn action_paralysis_loop_reaches_verifier_and_escapes() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.92; 10]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            history_window: 25,
+            stage1_sim_threshold: 0.82,
+            stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.20,
+            verifier_hard_hits: 3,
+            early_hard_hits_blocks: 0,
+            min_blocks_before_hard: 0,
+            max_pivots: 0,
+            answer_convergence_trigger: 0,
+            ..GateOptions::default()
+        });
+        let chunk = "Let me write.\nProducing.\nWriting.\nGo.\nLet me write.\nNow.\nOK.\n\n";
+        assert!((60..105).contains(&chunk.trim().chars().count()));
+        let mut escaped = false;
+        for _ in 0..8 {
+            let d = gate.push_reasoning_with_verifier(chunk, &embedder, Some(&verifier));
+            if matches!(
+                d,
+                GateDecision::HardEscape {
+                    reason: TriggerReason::VerifierLoop { hits: 3, .. },
+                    ..
+                }
+            ) {
+                escaped = true;
+                break;
+            }
+        }
+        assert!(escaped, "expected action-paralysis loop to reach verifier and trigger HardEscape");
     }
 }
