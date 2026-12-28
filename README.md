@@ -237,25 +237,43 @@ Supported labeling modes (`--label-mode`):
 Default mode uses the frozen `val`/`test` split in `data/splits_v25_public.json` (and `--standalone` creates its own stratified 80/10/10 split on its first run). Both modes freeze the embeddings and bottom 4 layers, export FP32 → dynamic INT8 ONNX, run latency and AUC checks, back up the previous model to `<deploy-dir>.prev`, and deploy the new `model.onnx`.
 
 ### 4. Delegating Labeling & Retraining to an AI Agent
-Most users do not want to label pairs manually. Once you have collected enough pairs in `~/.cache/sophia-gate/sophia_hard_pairs.jsonl`, you can ask an AI coding agent (Claude Code, Codex, Cursor, etc.) to blind-label them and run the retraining script for you. Example prompt:
+Most users do not want to label pairs manually. Once you have collected enough pairs in `~/.cache/sophia-gate/sophia_hard_pairs.jsonl`, you can ask an AI coding agent (Claude Code, Codex, Cursor, etc.) to blind-label them, filter out low-quality samples, and run the retraining script for you. Example prompt:
 
 ```text
-Please blind-label the untrained pairs in ~/.cache/sophia-gate/sophia_hard_pairs.jsonl
-and retrain sophia-gate-qwen4's loop verifier:
+Please blind-label the untrained pairs in ~/.cache/sophia-gate/sophia_hard_pairs.jsonl,
+separate and exclude low-quality data, and retrain sophia-gate-qwen4's loop verifier:
 
-1. Read each record with len_b >= 60 (ignore p_loop, action_taken, and collect_reason
-   so labeling stays blind).
-2. Assign label 0 (PROGRESS: genuine new step, self-correction, or distinct case) or
-   1 (LOOP: unproductive repetition, paraphrase loop, or indecision loop).
-3. Save the labeled records to ~/.cache/sophia-gate/sophia_hard_pairs_labeled.jsonl
-   preserving all original fields plus "label".
-4. Check sample count before training:
-   - Default (uses bundled data/splits_v25_public.json): run once 200 new pairs are collected.
+1. Pre-filter structurally low-quality records before labeling:
+   - Keep only records with len(current_text.strip()) >= 60 and len(matched_text.strip()) >= 60.
+   - Collapse near-duplicates within the batch (and vs existing labeled pairs) where
+     token_jaccard >= 0.80 on normalized (matched_text + current_text) or normalized
+     current_text[:160] matches; keep at most 1 representative per cluster so repeated
+     loops from one task do not flood training (live pairs are 2x upsampled).
+   - Ignore p_loop, action_taken, collect_reason, and implicit_feedback so labeling stays blind.
+2. For each remaining pair, assign:
+   - "label": 0 (PROGRESS: genuine new step, self-correction, or distinct case) or
+              1 (LOOP: unproductive repetition, paraphrase/indecision loop, or action paralysis).
+   - "label_quality": "high" | "medium" | "low", and "label_confidence": 1..5.
+   - Mark as "low" (with a brief "drop_reason") if the pair is:
+     (a) a raw non-reasoning dump (e.g., DNA/codon/hex/numeric tables or copy-pasted prompts),
+     (b) severely truncated mid-sentence/mid-code so LOOP vs PROGRESS cannot be judged reliably,
+     (c) genuinely 50/50 borderline/ambiguous (would inject label noise), or
+     (d) a contextless boilerplate stub (note: repeated action paralysis confirmed by
+         prev1/prev2/matched is valid label=1, not low quality).
+3. Separate accepted vs rejected records:
+   - Append ONLY accepted records (label_quality in {"high", "medium"} and label_confidence >= 3)
+     to ~/.cache/sophia-gate/sophia_hard_pairs_labeled.jsonl, preserving all original fields plus
+     "label", "label_quality", and "label_confidence".
+   - Save dropped duplicates and low-quality records (with reasons) separately to
+     ~/.cache/sophia-gate/sophia_hard_pairs_rejected.jsonl so they are excluded from training.
+4. Check accepted sample count before training:
+   - Default (uses bundled data/splits_v25_public.json): run once ~200 new pairs are collected.
    - Only if using --standalone without bundled data: require >= 300 pairs (>= 60 per class; 500-1,000 recommended).
 5. Install scripts/requirements-retrain.txt if missing, then run:
    python3 scripts/retrain_v25.py --label-mode import --deploy-dir ./models/deberta-v3-loop-v25
-6. Report label distribution, validation/test AUC, CPU latency, and whether the
-   new model passed the deployment check.
+6. Report the quality-filter funnel (raw -> deduped -> low-quality dropped -> accepted),
+   label distribution, validation/test AUC, CPU latency, and whether the new model passed
+   the deployment check.
 ```
 
 ---
