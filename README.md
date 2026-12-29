@@ -128,8 +128,9 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 | `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
 | `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape (raised to at least `4` below `--early-hard-hits-blocks` when enabled). |
 | `--early-hard-hits-blocks` (`SOPHIA_EARLY_HARD_HITS_BLOCKS`) | `0` | Optional block threshold below which verifier Hard Escape requires at least `4` hits (`0` disables). |
-| `--verifier-hit-cooldown` (`SOPHIA_VERIFIER_HIT_COOLDOWN`) | `3` | Cooldown blocks after a counted hit during which subsequent burst hits are ignored (`0` disables). |
-| `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `9` | Quiet-window block gap after the last counted hit that clears all cumulative hits (`0` = unbounded). |
+| `--verifier-hit-cooldown` (`SOPHIA_VERIFIER_HIT_COOLDOWN`) | `3` | Per-bucket cooldown blocks after a counted hit during which subsequent burst hits are ignored (`0` disables). |
+| `--verifier-hit-bucket-sim` (`SOPHIA_VERIFIER_HIT_BUCKET_SIM`) | `0.80` | Minimum embedding cosine similarity to group a hit into an existing context bucket (`<= 0.0` uses one global bucket). |
+| `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `20` | Quiet-window block gap after a hit bucket's last counted hit that expires that bucket (`0` = unbounded). |
 | `--min-blocks-before-hard` (`SOPHIA_MIN_BLOCKS_BEFORE_HARD`) | `0` | Optional hard suppression before N blocks (`0` = disabled by default). |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
 

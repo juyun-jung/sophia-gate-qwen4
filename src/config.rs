@@ -119,13 +119,17 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_VERIFIER_HARD_HITS", default_value_t = 3)]
     pub verifier_hard_hits: usize,
 
-    /// Quiet-window block gap after the last counted verifier hit that clears all hits (0 = unbounded)
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 9)]
+    /// Quiet-window block gap after a hit bucket's last counted hit that expires that bucket (0 = unbounded)
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 20)]
     pub verifier_hit_window: usize,
 
-    /// Cooldown blocks after a counted verifier hit during which subsequent hits are ignored (0 disables)
+    /// Per-bucket cooldown blocks after a counted verifier hit during which subsequent hits are ignored (0 disables)
     #[arg(long, env = "SOPHIA_VERIFIER_HIT_COOLDOWN", default_value_t = 3)]
     pub verifier_hit_cooldown: usize,
+
+    /// Minimum embedding cosine similarity to group a verifier hit into an existing context bucket (<= 0.0 uses one global bucket)
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_BUCKET_SIM", default_value_t = 0.80)]
+    pub verifier_hit_bucket_sim: f32,
 
     /// Minimum completed thought blocks required before loop/safetynet Hard Escape can fire (0 disables)
     #[arg(long, env = "SOPHIA_MIN_BLOCKS_BEFORE_HARD", default_value_t = 0)]

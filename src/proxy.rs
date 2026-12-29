@@ -2117,6 +2117,7 @@ mod tests {
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
             verifier_hit_cooldown: 0,
+            verifier_hit_bucket_sim: 0.80,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             safetynet_revisit: 10,

@@ -112,6 +112,7 @@ pub struct GateOptions {
     pub verifier_hard_hits: usize,
     pub verifier_hit_window: usize,
     pub verifier_hit_cooldown: usize,
+    pub verifier_hit_bucket_sim: f32,
     pub min_blocks_before_hard: usize,
     pub early_hard_hits_blocks: usize,
     pub safetynet_revisit: usize,
@@ -138,6 +139,7 @@ impl GateOptions {
             verifier_hard_hits: cfg.verifier_hard_hits,
             verifier_hit_window: cfg.verifier_hit_window,
             verifier_hit_cooldown: cfg.verifier_hit_cooldown,
+            verifier_hit_bucket_sim: cfg.verifier_hit_bucket_sim,
             min_blocks_before_hard: cfg.min_blocks_before_hard,
             early_hard_hits_blocks: cfg.early_hard_hits_blocks,
             safetynet_revisit: cfg.safetynet_revisit,
@@ -164,8 +166,9 @@ impl Default for GateOptions {
             verifier_hit_threshold: 0.20,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
-            verifier_hit_window: 9,
+            verifier_hit_window: 20,
             verifier_hit_cooldown: 3,
+            verifier_hit_bucket_sim: 0.80,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             safetynet_revisit: 10,
@@ -203,6 +206,14 @@ impl BlockMeta {
     }
 }
 
+const MAX_HIT_BUCKETS: usize = 8;
+
+#[derive(Debug, Clone)]
+struct HitBucket {
+    indices: Vec<usize>,
+    embeddings: Vec<Vec<f32>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TwoStageGate {
     opts: GateOptions,
@@ -222,6 +233,7 @@ pub struct TwoStageGate {
     pub same_state_streak: usize,
     pub verifier_hits: usize,
     verifier_hit_indices: VecDeque<usize>,
+    verifier_hit_buckets: Vec<HitBucket>,
     /// Unix seconds when the most recent verifier hit was recorded.
     pub last_hit_at: Option<u64>,
     /// Unix seconds when the most recent hard escape fired.
@@ -290,6 +302,7 @@ impl TwoStageGate {
             same_state_streak: 0,
             verifier_hits: 0,
             verifier_hit_indices: VecDeque::new(),
+            verifier_hit_buckets: Vec::new(),
             last_hit_at: None,
             last_hard_escape_at: None,
             similarities: Vec::new(),
@@ -670,6 +683,22 @@ impl TwoStageGate {
         }
     }
 
+    /// Sync `verifier_hits` and `verifier_hit_indices` to the bucket with the largest
+    /// hit count (breaking ties by most recent hit block).
+    fn sync_dominant_hit_bucket(&mut self) {
+        if let Some(best) = self
+            .verifier_hit_buckets
+            .iter()
+            .max_by_key(|b| (b.indices.len(), b.indices.last().copied().unwrap_or(0)))
+        {
+            self.verifier_hits = best.indices.len();
+            self.verifier_hit_indices = best.indices.iter().copied().collect();
+        } else {
+            self.verifier_hits = 0;
+            self.verifier_hit_indices.clear();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn score_block(
         &mut self,
@@ -756,15 +785,17 @@ impl TwoStageGate {
         }
         let rev82_w25: usize = self.recent_hit82.iter().filter(|&&h| h).count();
 
-        // Clear all cumulative verifier hits after a quiet gap exceeding verifier_hit_window
-        // since the most recent counted hit.
-        if self.opts.verifier_hit_window > 0 {
-            if let Some(&last_hit) = self.verifier_hit_indices.back() {
-                if index.saturating_sub(last_hit) > self.opts.verifier_hit_window {
-                    self.verifier_hit_indices.clear();
-                }
-            }
-            self.verifier_hits = self.verifier_hit_indices.len();
+        // Expire each context hit bucket independently after a quiet gap exceeding
+        // verifier_hit_window since that bucket's most recent counted hit.
+        if self.opts.verifier_hit_window > 0 && !self.verifier_hit_buckets.is_empty() {
+            let win = self.opts.verifier_hit_window;
+            self.verifier_hit_buckets.retain(|b| {
+                b.indices
+                    .last()
+                    .map(|&last| index.saturating_sub(last) <= win)
+                    .unwrap_or(false)
+            });
+            self.sync_dominant_hit_bucket();
         }
 
         // Optional Stage-2 ONNX DeBERTa verifier (OptB-3Hit + SafetyNet)
@@ -811,29 +842,100 @@ impl TwoStageGate {
                         } else {
                             self.opts.verifier_hard_hits
                         };
-                        let in_cooldown = self.opts.verifier_hit_cooldown > 0
-                            && self
-                                .verifier_hit_indices
+                        let mut hit_bucket_hits: Option<usize> = None;
+                        if !code_draft_exempt && p_loop >= self.opts.verifier_hit_threshold {
+                            let curr_emb = self
+                                .recent_embeddings
                                 .back()
-                                .map(|&last| index.saturating_sub(last) <= self.opts.verifier_hit_cooldown)
-                                .unwrap_or(false);
-                        if !code_draft_exempt
-                            && !in_cooldown
-                            && p_loop >= self.opts.verifier_hit_threshold
-                        {
-                            self.verifier_hit_indices.push_back(index);
-                            self.verifier_hits = self.verifier_hit_indices.len();
-                            self.last_hit_at = Some(now_unix_secs());
-                            self.pending_hit_notices.push(format!(
-                                "\n[sophia-gate: hit {}/{} b{} p={:.3} sim={:.3} rev={}]\n",
-                                self.verifier_hits, effective_hard_hits, index, p_loop, sim, rev82_w25
-                            ));
+                                .filter(|(i, _)| *i == index)
+                                .map(|(_, e)| e.clone());
+                            let matched_bucket_idx = if self.opts.verifier_hit_bucket_sim <= 0.0 {
+                                if self.verifier_hit_buckets.is_empty() {
+                                    None
+                                } else {
+                                    Some(0)
+                                }
+                            } else if let Some(ref emb) = curr_emb {
+                                let mut best: Option<(usize, f32)> = None;
+                                for (bi, b) in self.verifier_hit_buckets.iter().enumerate() {
+                                    let bsim = b
+                                        .embeddings
+                                        .iter()
+                                        .map(|e| cosine_similarity(emb, e))
+                                        .fold(-1.0_f32, f32::max);
+                                    if best.map(|(_, s)| bsim > s).unwrap_or(true) {
+                                        best = Some((bi, bsim));
+                                    }
+                                }
+                                best.filter(|&(_, s)| s >= self.opts.verifier_hit_bucket_sim)
+                                    .map(|(bi, _)| bi)
+                            } else {
+                                None
+                            };
+
+                            let mut recorded_bucket_idx: Option<usize> = None;
+                            if let Some(bi) = matched_bucket_idx {
+                                let in_cooldown = self.opts.verifier_hit_cooldown > 0
+                                    && self.verifier_hit_buckets[bi]
+                                        .indices
+                                        .last()
+                                        .map(|&last| {
+                                            index.saturating_sub(last)
+                                                <= self.opts.verifier_hit_cooldown
+                                        })
+                                        .unwrap_or(false);
+                                if !in_cooldown {
+                                    self.verifier_hit_buckets[bi].indices.push(index);
+                                    if let Some(emb) = curr_emb {
+                                        self.verifier_hit_buckets[bi].embeddings.push(emb);
+                                    }
+                                    recorded_bucket_idx = Some(bi);
+                                }
+                            } else {
+                                self.verifier_hit_buckets.push(HitBucket {
+                                    indices: vec![index],
+                                    embeddings: curr_emb.into_iter().collect(),
+                                });
+                                if self.verifier_hit_buckets.len() > MAX_HIT_BUCKETS {
+                                    self.verifier_hit_buckets.remove(0);
+                                }
+                                recorded_bucket_idx = Some(self.verifier_hit_buckets.len() - 1);
+                            }
+
+                            if let Some(bi) = recorded_bucket_idx {
+                                let b_hits = self.verifier_hit_buckets[bi].indices.len();
+                                hit_bucket_hits = Some(b_hits);
+                                let max_hits = self
+                                    .verifier_hit_buckets
+                                    .iter()
+                                    .map(|b| b.indices.len())
+                                    .max()
+                                    .unwrap_or(b_hits);
+                                self.verifier_hits = max_hits;
+                                if b_hits >= effective_hard_hits || b_hits >= max_hits {
+                                    self.verifier_hit_indices =
+                                        self.verifier_hit_buckets[bi].indices.iter().copied().collect();
+                                } else if let Some(best) = self
+                                    .verifier_hit_buckets
+                                    .iter()
+                                    .max_by_key(|b| (b.indices.len(), b.indices.last().copied().unwrap_or(0)))
+                                {
+                                    self.verifier_hits = best.indices.len();
+                                    self.verifier_hit_indices = best.indices.iter().copied().collect();
+                                }
+                                self.last_hit_at = Some(now_unix_secs());
+                                self.pending_hit_notices.push(format!(
+                                    "\n[sophia-gate: hit {}/{} b{} p={:.3} sim={:.3} rev={}]\n",
+                                    b_hits, effective_hard_hits, index, p_loop, sim, rev82_w25
+                                ));
+                            }
                         }
                         let hard_allowed = index >= self.opts.min_blocks_before_hard;
                         let is_hard_hits = hard_allowed
                             && !code_draft_exempt
-                            && !in_cooldown
-                            && self.verifier_hits >= effective_hard_hits;
+                            && hit_bucket_hits
+                                .map(|h| h >= effective_hard_hits)
+                                .unwrap_or(false);
                         let is_hard_revisit = hard_allowed
                             && !code_draft_exempt
                             && rev82_w25 >= self.opts.safetynet_revisit
@@ -853,7 +955,7 @@ impl TwoStageGate {
                                 similarity: sim,
                                 revisit: rev82_w25,
                                 verifier_prob: p_loop,
-                                hits: self.verifier_hits,
+                                hits: hit_bucket_hits.unwrap_or(self.verifier_hits),
                                 matched_block: m_idx,
                                 trigger_marker: trigger_marker.clone(),
                                 safety_net: !is_hard_hits,
@@ -2801,7 +2903,8 @@ mod tests {
             ..GateOptions::default()
         });
         assert_eq!(gate.opts.verifier_hit_cooldown, 3);
-        assert_eq!(gate.opts.verifier_hit_window, 9);
+        assert_eq!(gate.opts.verifier_hit_window, 20);
+        assert!((gate.opts.verifier_hit_bucket_sim - 0.80).abs() < 1e-6);
         assert_eq!(gate.opts.early_hard_hits_blocks, 0);
 
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
@@ -2848,6 +2951,7 @@ mod tests {
             max_pivots: 0,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
+            verifier_hit_window: 9,
             safetynet_revisit: 99,
             safetynet_streak: 99,
             ..GateOptions::default()
@@ -2890,6 +2994,159 @@ mod tests {
         assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier)), GateDecision::Continue);
         assert_eq!(gate.push_reasoning_with_verifier("Hmm, end.", &embedder, Some(&verifier)), GateDecision::Continue);
         assert_eq!(gate.verifier_hits, 1, "first hit after full reset must count as 1/3");
+        assert!(!gate.triggered);
+    }
+
+    #[test]
+    fn verifier_context_buckets_isolate_unrelated_hits_and_merge_same_context() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.45; 30]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+
+        let topic_a = "Database connection pool timeout configuration retries exhausted waiting postgresql socket acquisition.\n";
+        let topic_b = "Fourier spectral decomposition eigenvalue matrix hermitian orthogonal basis transformation theorem.\n";
+        let topic_c = "Frontend stylesheet flexbox padding viewport typography color gradient animation transition layout.\n";
+
+        let ea = embedder.embed(topic_a).unwrap();
+        let eb = embedder.embed(topic_b).unwrap();
+        let ec = embedder.embed(topic_c).unwrap();
+        assert!(cosine_similarity(&ea, &eb) < 0.50);
+        assert!(cosine_similarity(&ea, &ec) < 0.50);
+        assert!(cosine_similarity(&eb, &ec) < 0.50);
+
+        // Push topic_a 3x -> finalizes 2x, plus topic_b 3x -> 1 hit in A, 1 hit in B.
+        // Every push starts with a discourse marker so each block boundary flushes cleanly.
+        let mut topic_a_hits: Vec<usize> = Vec::new();
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Actually, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Hmm, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        // Pushing topic_b finalizes b2 (3rd topic_a block, rev=2 -> hit #1 in bucket A).
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_b}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.verifier_hit_buckets.len(), 1);
+        topic_a_hits.push(gate.verifier_hit_buckets[0].indices[0]);
+
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Actually, {topic_b}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Hmm, {topic_b}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_c}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.verifier_hit_buckets.len(), 2);
+
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Actually, {topic_c}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Hmm, {topic_c}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        // Pushing topic_a finalizes b8 (3rd topic_c block, cooldown in C) -> 3 distinct buckets.
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.verifier_hit_buckets.len(), 3, "three unrelated topics must live in separate buckets");
+        assert_eq!(gate.verifier_hits, 1, "unrelated hits across topics must not sum");
+        assert!(!gate.triggered);
+
+        // Finalize topic_a again (b9, past C=3 and within W=20) -> bucket A hits 2/3.
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Actually, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        topic_a_hits.push(gate.verifier_hit_buckets[0].indices[1]);
+        assert_eq!(gate.verifier_hits, 2);
+        assert!(!gate.triggered);
+
+        // 3 cooldown/spacer blocks then one more topic_a hit -> bucket A reaches 3/3.
+        let spacers = [
+            "Wait, inspecting compiler borrow checker lifetime elision rules on slice references.\n",
+            "Actually, auditing authentication bearer signature expiry timestamps across gateway nodes.\n",
+            "Hmm, profiling garbage collector pause latency spikes during batch serialization workloads.\n",
+        ];
+        for s in &spacers {
+            assert_eq!(gate.push_reasoning_with_verifier(s, &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Hmm, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        let esc = gate.push_reasoning_with_verifier("Wait, done.", &embedder, Some(&verifier));
+        match esc {
+            GateDecision::HardEscape {
+                reason: TriggerReason::VerifierLoop { hits, safety_net, .. },
+                ..
+            } => {
+                assert_eq!(hits, 3);
+                assert!(!safety_net);
+            }
+            other => panic!("expected HardEscape from topic_a bucket reaching 3 hits, got {other:?}"),
+        }
+        let final_indices: Vec<usize> = gate.verifier_hit_indices.iter().copied().collect();
+        assert_eq!(final_indices.len(), 3);
+        assert_eq!(&final_indices[..2], &topic_a_hits[..]);
+        assert!(final_indices[2] > final_indices[1] + 3);
+    }
+
+    #[test]
+    fn verifier_context_buckets_expire_independently_after_window_20() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.45; 30]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 1, // allow single revisit to open bucket cleanly in test
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+
+        let topic_a = "Database connection pool timeout configuration retries exhausted waiting postgresql socket acquisition.\n";
+        let topic_b = "Fourier spectral decomposition eigenvalue matrix hermitian orthogonal basis transformation theorem.\n";
+
+        // Build 2 hits in topic_a (b2 and b6, spaced by C=3), then record 1 hit in topic_b later.
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        for _ in 0..7 {
+            assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_a}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        // Push topic_b (with marker) to finalize the 7th topic_a block (cooldown); bucket A has hits [2, 6].
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_b}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.verifier_hit_buckets.len(), 1);
+        assert_eq!(gate.verifier_hit_buckets[0].indices.len(), 2);
+        let topic_a_last = *gate.verifier_hit_buckets[0].indices.last().unwrap();
+
+        // Feed distinct filler blocks to advance past topic_a's quiet window later,
+        // inserting topic_b hit mid-way so topic_a expires while topic_b survives.
+        let make_filler = |k: usize| -> String {
+            let p = match k % 3 {
+                0 => "Wait",
+                1 => "Actually",
+                _ => "Hmm",
+            };
+            format!("{p}, exploring independent module_{k} subsystem with unique symbol_{k} metric_{k} artifact_{k} verification.\n")
+        };
+
+        for k in 0..10 {
+            assert_eq!(gate.push_reasoning_with_verifier(&make_filler(k), &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        // Revisit topic_b (creates topic_b bucket cleanly after gap from topic_a)
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {topic_b}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&make_filler(10), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.verifier_hit_buckets.len(), 2);
+        let topic_b_hit = gate.verifier_hit_buckets[1].indices[0];
+        assert!(topic_b_hit > topic_a_last);
+
+        // Advance until index - topic_a_last > 20 while index - topic_b_hit <= 20
+        for k in 11..20 {
+            assert_eq!(gate.push_reasoning_with_verifier(&make_filler(k), &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        let last_idx = gate.blocks.len() - 1;
+        assert!(last_idx - topic_a_last > 20, "topic_a gap must exceed W=20 (got {})", last_idx - topic_a_last);
+        assert!(last_idx - topic_b_hit <= 20, "topic_b gap must stay <= W=20 (got {})", last_idx - topic_b_hit);
+
+        assert_eq!(gate.verifier_hit_buckets.len(), 1, "expired topic_a bucket must be pruned");
+        assert_eq!(gate.verifier_hits, 1, "surviving topic_b bucket must remain with 1 hit");
+        assert_eq!(gate.verifier_hit_indices.iter().copied().collect::<Vec<_>>(), vec![topic_b_hit]);
         assert!(!gate.triggered);
     }
 }
