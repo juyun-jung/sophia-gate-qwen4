@@ -18,10 +18,10 @@ use crate::logger::{
 };
 use crate::proxy::{
     build_completion_body, build_continuation_prompt, compute_implicit_feedback,
-    drain_named_sse_events, drain_sse_events, estimate_delta_tokens, format_reason_brief,
+    drain_named_sse_events, drain_sse_events, format_reason_brief,
     forward_request_headers, forward_response_headers, hash_last_user_prompt, reason_to_event,
     render_template_with_quoting, resolve_completion_prompt, AppState, RenderedTemplate,
-    ThinkEndSplitter,
+    ThinkEndSplitter, TokenEstimator,
 };
 use crate::tool_parser::{ParsedEvent, ToolCallStreamParser};
 
@@ -791,8 +791,8 @@ async fn run_gated_anthropic_stream(
         .pointer("/thinking/budget_tokens")
         .and_then(|v| v.as_u64())
         .or_else(|| request_body.get("thinking_token_budget").and_then(|v| v.as_u64()));
-    let mut generated_tokens: u64 = 0;
-    let mut reasoning_tokens: u64 = 0;
+    let mut generated_est = TokenEstimator::default();
+    let mut reasoning_est = TokenEstimator::default();
 
     'outer: while let Some(item) = byte_stream.next().await {
         let bytes = match item {
@@ -887,9 +887,8 @@ async fn run_gated_anthropic_stream(
                 && v.pointer("/delta/type").and_then(|t| t.as_str()) == Some("thinking_delta")
             {
                 if let Some(piece) = v.pointer("/delta/thinking").and_then(|t| t.as_str()) {
-                    let dt = estimate_delta_tokens(piece);
-                    reasoning_tokens += dt;
-                    generated_tokens += dt;
+                    reasoning_est.add(piece);
+                    generated_est.add(piece);
                     if !live_header_sent {
                         live_header_sent = true;
                         let ts = chrono::Local::now().format("%H:%M:%S");
@@ -920,7 +919,7 @@ async fn run_gated_anthropic_stream(
                 && v.pointer("/delta/type").and_then(|t| t.as_str()) == Some("text_delta")
             {
                 if let Some(piece) = v.pointer("/delta/text").and_then(|t| t.as_str()) {
-                    generated_tokens += estimate_delta_tokens(piece);
+                    generated_est.add(piece);
                 }
             }
         }
@@ -998,7 +997,7 @@ async fn run_gated_anthropic_stream(
                 &mut et,
             )
             .await;
-            emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
+            emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_est.tokens()).await;
             return;
         }
     };
@@ -1057,9 +1056,8 @@ async fn run_gated_anthropic_stream(
                 )
                 .await;
                 gate.record_pivot_text(&state.config.pivot_text);
-                let pivot_tok = estimate_delta_tokens(&state.config.pivot_text);
-                reasoning_tokens += pivot_tok;
-                generated_tokens += pivot_tok;
+                reasoning_est.add(&state.config.pivot_text);
+                generated_est.add(&state.config.pivot_text);
 
                 let comp_body = build_completion_body(
                     &model,
@@ -1067,7 +1065,7 @@ async fn run_gated_anthropic_stream(
                     &request_body,
                     state.config.escape_max_tokens,
                     Some(state.config.pivot_presence_penalty),
-                    generated_tokens,
+                    generated_est.tokens(),
                 );
                 let comp_resp = match send_completion_with_keepalive(
                     &state.client,
@@ -1082,12 +1080,12 @@ async fn run_gated_anthropic_stream(
                     Ok(r) => {
                         let status = r.status();
                         warn!("anthropic soft pivot /v1/completions returned {status}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_est.tokens()).await;
                         break 'intervene;
                     }
                     Err(e) => {
                         warn!("anthropic soft pivot /v1/completions failed: {e}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_est.tokens()).await;
                         break 'intervene;
                     }
                 };
@@ -1137,9 +1135,8 @@ async fn run_gated_anthropic_stream(
                         keepalive.reset();
                         let (r_part, c_part) = splitter.push(piece);
                         if !r_part.is_empty() {
-                            let dt = estimate_delta_tokens(&r_part);
-                            reasoning_tokens += dt;
-                            generated_tokens += dt;
+                            reasoning_est.add(&r_part);
+                            generated_est.add(&r_part);
                             live_emit(&state.live_tx, &r_part);
                             if !emit_anthropic_thinking_delta(&tx, &mut thinking_idx, &mut next_block_idx, &r_part).await {
                                 client_aborted = true;
@@ -1165,11 +1162,12 @@ async fn run_gated_anthropic_stream(
                                 break 'pivot_loop;
                             }
                             if let Some(budget) = thinking_budget {
-                                if reasoning_tokens >= budget {
+                                let r_tok = reasoning_est.tokens();
+                                if r_tok >= budget {
                                     gate.note_hard_escape();
                                     pending_decision = Some(GateDecision::HardEscape {
                                         reason: TriggerReason::ThinkingBudgetExhausted {
-                                            tokens_used: reasoning_tokens,
+                                            tokens_used: r_tok,
                                             budget,
                                         },
                                         trigger_char_offset: gate
@@ -1183,7 +1181,7 @@ async fn run_gated_anthropic_stream(
                             }
                         }
                         if !c_part.is_empty() {
-                            generated_tokens += estimate_delta_tokens(&c_part);
+                            generated_est.add(&c_part);
                             if !close_anthropic_thinking_block(&tx, &mut thinking_idx).await {
                                 client_aborted = true;
                                 break 'intervene;
@@ -1212,7 +1210,7 @@ async fn run_gated_anthropic_stream(
                 }
                 let (tail_r, _) = splitter.flush();
                 if !tail_r.is_empty() {
-                    generated_tokens += estimate_delta_tokens(&tail_r);
+                    generated_est.add(&tail_r);
                     let _ = emit_anthropic_thinking_delta(&tx, &mut thinking_idx, &mut next_block_idx, &tail_r).await;
                 }
                 let remaining = parser.flush();
@@ -1225,7 +1223,7 @@ async fn run_gated_anthropic_stream(
                     &mut escaped_tool_calls,
                 )
                 .await;
-                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty(), generated_tokens).await;
+                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty(), generated_est.tokens()).await;
                 break;
             }
             GateDecision::HardEscape {
@@ -1281,14 +1279,14 @@ async fn run_gated_anthropic_stream(
                     rendered_prompt.sentinel.as_deref(),
                 )
                 .await;
-                generated_tokens += estimate_delta_tokens(escape_text);
+                generated_est.add(escape_text);
                 let comp_body = build_completion_body(
                     &model,
                     resolved_prompt,
                     &request_body,
                     state.config.escape_max_tokens,
                     None,
-                    generated_tokens,
+                    generated_est.tokens(),
                 );
                 let comp_resp = match send_completion_with_keepalive(
                     &state.client,
@@ -1303,12 +1301,12 @@ async fn run_gated_anthropic_stream(
                     Ok(r) => {
                         let status = r.status();
                         warn!("anthropic continuation /v1/completions returned {status}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_est.tokens()).await;
                         break 'intervene;
                     }
                     Err(e) => {
                         warn!("anthropic continuation /v1/completions failed: {e}");
-                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_tokens).await;
+                        emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, false, generated_est.tokens()).await;
                         break 'intervene;
                     }
                 };
@@ -1355,7 +1353,7 @@ async fn run_gated_anthropic_stream(
                             continue;
                         }
                         keepalive.reset();
-                        generated_tokens += estimate_delta_tokens(piece);
+                        generated_est.add(piece);
                         let events = parser.push(piece);
                         let mut to_emit = Vec::with_capacity(events.len());
                         for ev in events {
@@ -1413,7 +1411,7 @@ async fn run_gated_anthropic_stream(
                     )
                     .await;
                 }
-                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty(), generated_tokens).await;
+                emit_anthropic_finish(&tx, &mut thinking_idx, &mut open_text_idx, !escaped_tool_calls.is_empty(), generated_est.tokens()).await;
                 break;
             }
         }

@@ -643,6 +643,7 @@ pub(crate) fn format_reason_brief(reason: &TriggerReason) -> String {
 
 /// Conservative streaming token estimator for budget enforcement:
 /// 0 for empty strings, otherwise `ceil(chars / 4)` with a minimum of 1 token per non-empty SSE delta.
+#[cfg(test)]
 #[inline]
 pub(crate) fn estimate_delta_tokens(piece: &str) -> u64 {
     if piece.is_empty() {
@@ -650,6 +651,42 @@ pub(crate) fn estimate_delta_tokens(piece: &str) -> u64 {
     } else {
         ((piece.chars().count() as u64).div_ceil(4)).max(1)
     }
+}
+
+/// Streaming token estimator that accumulates total characters before dividing by 4,
+/// avoiding per-chunk ceiling inflation across thousands of short SSE deltas.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TokenEstimator {
+    chars: u64,
+    min_tokens: u64,
+}
+
+impl TokenEstimator {
+    #[inline]
+    pub fn add(&mut self, piece: &str) {
+        self.chars = self.chars.saturating_add(piece.chars().count() as u64);
+    }
+
+    #[inline]
+    pub fn sync_min_tokens(&mut self, tokens: u64) {
+        if tokens > self.min_tokens {
+            self.min_tokens = tokens;
+        }
+    }
+
+    #[inline]
+    pub fn tokens(&self) -> u64 {
+        self.chars.div_ceil(4).max(self.min_tokens)
+    }
+}
+
+#[inline]
+fn has_nonempty_tools(request_body: &Value) -> bool {
+    request_body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
 }
 
 pub(crate) fn build_completion_body(
@@ -670,9 +707,16 @@ pub(crate) fn build_completion_body(
         .or_else(|| request_body.get("max_output_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(default_max_tokens);
+    let min_floor: u64 = if presence_penalty_floor.is_some() {
+        64
+    } else if has_nonempty_tools(request_body) {
+        2048
+    } else {
+        512
+    };
     let rem_max = orig_max
         .saturating_sub(tokens_already_generated)
-        .max(64)
+        .max(min_floor)
         .min(orig_max);
     comp_body.insert("max_tokens".to_string(), json!(rem_max));
 
@@ -786,8 +830,8 @@ async fn run_gated_stream(
         .get("thinking_token_budget")
         .and_then(|v| v.as_u64())
         .or(dynamic_budget);
-    let mut generated_tokens: u64 = 0;
-    let mut reasoning_tokens: u64 = 0;
+    let mut generated_est = TokenEstimator::default();
+    let mut reasoning_est = TokenEstimator::default();
 
     'outer: while let Some(item) = byte_stream.next().await {
         let bytes = match item {
@@ -845,9 +889,7 @@ async fn run_gated_stream(
                 .pointer("/usage/completion_tokens")
                 .and_then(|v| v.as_u64())
             {
-                if comp_tok > generated_tokens {
-                    generated_tokens = comp_tok;
-                }
+                generated_est.sync_min_tokens(comp_tok);
             }
 
             let mut reasoning_piece: Option<String> = delta
@@ -874,15 +916,14 @@ async fn run_gated_stream(
                             reasoning_piece = Some(content.to_string());
                         }
                     } else if !content.is_empty() {
-                        generated_tokens += estimate_delta_tokens(content);
+                        generated_est.add(content);
                     }
                 }
             }
 
             if let Some(piece) = reasoning_piece {
-                let dt = estimate_delta_tokens(&piece);
-                reasoning_tokens += dt;
-                generated_tokens += dt;
+                reasoning_est.add(&piece);
+                generated_est.add(&piece);
                 if !live_header_sent {
                     live_header_sent = true;
                     let ts = chrono::Local::now().format("%H:%M:%S");
@@ -1049,9 +1090,8 @@ async fn run_gated_stream(
                 )
                 .await;
                 gate.record_pivot_text(&state.config.pivot_text);
-                let pivot_tok = estimate_delta_tokens(&state.config.pivot_text);
-                reasoning_tokens += pivot_tok;
-                generated_tokens += pivot_tok;
+                reasoning_est.add(&state.config.pivot_text);
+                generated_est.add(&state.config.pivot_text);
 
                 let comp_body = build_completion_body(
                     &model,
@@ -1059,7 +1099,7 @@ async fn run_gated_stream(
                     &request_body,
                     state.config.escape_max_tokens,
                     Some(state.config.pivot_presence_penalty),
-                    generated_tokens,
+                    generated_est.tokens(),
                 );
                 let comp_resp = match send_openai_completion_with_keepalive(
                     &state.client,
@@ -1149,9 +1189,8 @@ async fn run_gated_stream(
                         keepalive.reset();
                         let (r_part, c_part) = splitter.push(piece);
                         if !r_part.is_empty() {
-                            let dt = estimate_delta_tokens(&r_part);
-                            reasoning_tokens += dt;
-                            generated_tokens += dt;
+                            reasoning_est.add(&r_part);
+                            generated_est.add(&r_part);
                             live_emit(&state.live_tx, &r_part);
                             let rc = make_chunk_json(
                                 &chunk_id,
@@ -1184,11 +1223,12 @@ async fn run_gated_stream(
                                 break 'pivot_loop;
                             }
                             if let Some(budget) = thinking_budget {
-                                if reasoning_tokens >= budget {
+                                let r_tok = reasoning_est.tokens();
+                                if r_tok >= budget {
                                     gate.note_hard_escape();
                                     pending_decision = Some(GateDecision::HardEscape {
                                         reason: TriggerReason::ThinkingBudgetExhausted {
-                                            tokens_used: reasoning_tokens,
+                                            tokens_used: r_tok,
                                             budget,
                                         },
                                         trigger_char_offset: gate
@@ -1202,7 +1242,7 @@ async fn run_gated_stream(
                             }
                         }
                         if !c_part.is_empty() {
-                            generated_tokens += estimate_delta_tokens(&c_part);
+                            generated_est.add(&c_part);
                             let events = parser.push(&c_part);
                             if !emit_parsed_events(
                                 events,
@@ -1230,7 +1270,7 @@ async fn run_gated_stream(
 
                 let (tail_r, _) = splitter.flush();
                 if !tail_r.is_empty() {
-                    generated_tokens += estimate_delta_tokens(&tail_r);
+                    generated_est.add(&tail_r);
                     let rc = make_chunk_json(
                         &chunk_id,
                         created,
@@ -1268,7 +1308,7 @@ async fn run_gated_stream(
                 let final_chunk = make_chunk_json(&chunk_id, created, &model, json!({}), json!(finish_reason));
                 let _ = tx.send(Ok(sse_data_bytes(&final_chunk))).await;
                 if include_usage {
-                    let usage_chunk = make_usage_chunk_json(&chunk_id, created, &model, prompt_tokens, generated_tokens);
+                    let usage_chunk = make_usage_chunk_json(&chunk_id, created, &model, prompt_tokens, generated_est.tokens());
                     let _ = tx.send(Ok(sse_data_bytes(&usage_chunk))).await;
                 }
                 let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
@@ -1333,7 +1373,7 @@ async fn run_gated_stream(
                     rendered_prompt.sentinel.as_deref(),
                 )
                 .await;
-                generated_tokens += estimate_delta_tokens(escape_text);
+                generated_est.add(escape_text);
 
                 // Keep original presence_penalty for final answer generation
                 let comp_body = build_completion_body(
@@ -1342,7 +1382,7 @@ async fn run_gated_stream(
                     &request_body,
                     state.config.escape_max_tokens,
                     None,
-                    generated_tokens,
+                    generated_est.tokens(),
                 );
                 let comp_resp = match send_openai_completion_with_keepalive(
                     &state.client,
@@ -1430,7 +1470,7 @@ async fn run_gated_stream(
                             continue;
                         }
                         keepalive.reset();
-                        generated_tokens += estimate_delta_tokens(piece);
+                        generated_est.add(piece);
                         let events = parser.push(piece);
                         let mut to_emit = Vec::with_capacity(events.len());
                         for ev in events {
@@ -1506,7 +1546,7 @@ async fn run_gated_stream(
                 let final_chunk = make_chunk_json(&chunk_id, created, &model, json!({}), json!(finish_reason));
                 let _ = tx.send(Ok(sse_data_bytes(&final_chunk))).await;
                 if include_usage {
-                    let usage_chunk = make_usage_chunk_json(&chunk_id, created, &model, prompt_tokens, generated_tokens);
+                    let usage_chunk = make_usage_chunk_json(&chunk_id, created, &model, prompt_tokens, generated_est.tokens());
                     let _ = tx.send(Ok(sse_data_bytes(&usage_chunk))).await;
                 }
                 let _ = tx.send(Ok(sse_data_bytes("[DONE]"))).await;
@@ -2458,13 +2498,32 @@ mod tests {
         });
         let b1 = build_completion_body("m", json!("p"), &req, 4096, Some(0.25), 350);
         assert_eq!(b1["max_tokens"], 650);
-        // Floor at 64 when almost exhausted so final answer can still close cleanly
-        let b2 = build_completion_body("m", json!("p"), &req, 4096, None, 990);
+        // Soft Pivot floor at 64 when almost exhausted
+        let b2 = build_completion_body("m", json!("p"), &req, 4096, Some(0.25), 990);
         assert_eq!(b2["max_tokens"], 64);
-        // Never exceeds orig_max even if orig_max < 64
+        // Plain Hard Escape (no tools) floor at 512
+        let b_plain = build_completion_body("m", json!("p"), &req, 4096, None, 990);
+        assert_eq!(b_plain["max_tokens"], 512);
+        // Tool-turn Hard Escape floor at 2048 so tool XML tags never truncate mid-call
+        let req_tools = json!({
+            "max_tokens": 32000,
+            "tools": [{"type": "function", "function": {"name": "Bash"}}],
+        });
+        let b_tools = build_completion_body("m", json!("p"), &req_tools, 4096, None, 31950);
+        assert_eq!(b_tools["max_tokens"], 2048);
+        // Never exceeds orig_max even if orig_max < floor
         let tiny = json!({ "max_completion_tokens": 40 });
         let b3 = build_completion_body("m", json!("p"), &tiny, 4096, None, 35);
         assert_eq!(b3["max_tokens"], 40);
+        // Chunk-invariant TokenEstimator vs per-chunk ceiling inflation
+        let mut est = TokenEstimator::default();
+        let mut inflated = 0u64;
+        for _ in 0..1000 {
+            est.add("abcde");
+            inflated += estimate_delta_tokens("abcde");
+        }
+        assert_eq!(est.tokens(), 1250);
+        assert_eq!(inflated, 2000);
         assert_eq!(estimate_delta_tokens(""), 0);
         assert_eq!(estimate_delta_tokens("a"), 1);
         assert_eq!(estimate_delta_tokens("abcdefgh"), 2);
@@ -2547,7 +2606,7 @@ mod tests {
             .json(&json!({
                 "model": "local/t",
                 "stream": true,
-                "max_tokens": 500,
+                "max_tokens": 1000,
                 "thinking_token_budget": 50,
                 "messages": [{"role": "user", "content": "test budget"}]
             }))
@@ -2563,7 +2622,7 @@ mod tests {
 
         let seen = max_seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "expected Soft Pivot then Hard Escape completions");
-        assert!(seen[0] < 500, "soft pivot max_tokens should subtract generated tokens: {seen:?}");
+        assert!(seen[0] < 1000, "soft pivot max_tokens should subtract generated tokens: {seen:?}");
         assert!(seen[1] < seen[0], "hard escape max_tokens should keep decreasing: {seen:?}");
 
         let log_content = tokio::fs::read_to_string(&log_path).await.unwrap();
