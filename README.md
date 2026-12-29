@@ -61,8 +61,6 @@ Evaluated on frozen hold-out splits (`v2.7`, `n = 174` val / `n = 168` test):
   - **Not tested outside reasoning-token streaming**: If an upstream model suppresses or omits raw thinking tokens, or does not support `/v1/completions` continuation, Stage 2 / Soft Pivot / Hard Escape cannot operate.
   - **No GPQA/HealthBench/LCB raw data included**: All GPQA-Diamond, HealthBench, and newly collected coding benchmark traces are excluded from the repository to prevent benchmark contamination. The sanitized base training splits (`data/splits_v25_public.json`, ~4.2 MB) are included so external users can fine-tune stably with `200` of their own pairs.
 
-> **Disclaimer (Coding & Agentic Tasks):** Although `v2.7` adds `293` blind-labeled coding hard pairs (on top of `342` `Bespoke-Stratos` pairs and `159` sanitized local Qwen4 dev/tool pairs), real-world performance on general coding benchmarks and multi-turn coding agents (where legitimate iterative debugging can look like repetition, and where tool-call loops happen across turns rather than inside a single `<think>` block) has **not yet been validated in a fresh live benchmark** and **may still be disappointing**. Use it only as a lightweight helper to curb runaway single-turn thinking loops, not as a general-purpose agent loop guard.
-
 ---
 
 ## Compatibility
