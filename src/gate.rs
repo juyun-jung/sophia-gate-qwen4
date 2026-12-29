@@ -168,7 +168,7 @@ impl Default for GateOptions {
             verifier_hard_hits: 3,
             verifier_hit_window: 20,
             verifier_hit_cooldown: 3,
-            verifier_hit_bucket_sim: 0.80,
+            verifier_hit_bucket_sim: 0.55,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             safetynet_revisit: 10,
@@ -2904,7 +2904,7 @@ mod tests {
         });
         assert_eq!(gate.opts.verifier_hit_cooldown, 3);
         assert_eq!(gate.opts.verifier_hit_window, 20);
-        assert!((gate.opts.verifier_hit_bucket_sim - 0.80).abs() < 1e-6);
+        assert!((gate.opts.verifier_hit_bucket_sim - 0.55).abs() < 1e-6);
         assert_eq!(gate.opts.early_hard_hits_blocks, 0);
 
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";

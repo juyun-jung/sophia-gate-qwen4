@@ -128,7 +128,7 @@ pub struct Config {
     pub verifier_hit_cooldown: usize,
 
     /// Minimum embedding cosine similarity to group a verifier hit into an existing context bucket (<= 0.0 uses one global bucket)
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_BUCKET_SIM", default_value_t = 0.80)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_BUCKET_SIM", default_value_t = 0.55)]
     pub verifier_hit_bucket_sim: f32,
 
     /// Minimum completed thought blocks required before loop/safetynet Hard Escape can fire (0 disables)
