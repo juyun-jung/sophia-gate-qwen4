@@ -126,9 +126,10 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 | `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.20` | `P(LOOP)` threshold counted as a cumulative hit. Higher = fewer false positives. |
 | `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`) | `0.59` | Single-block `P(LOOP)` threshold for immediate Soft Pivot. |
 | `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
-| `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape (raised to at least `4` below `--early-hard-hits-blocks`). |
-| `--early-hard-hits-blocks` (`SOPHIA_EARLY_HARD_HITS_BLOCKS`) | `20` | Block threshold below which verifier Hard Escape requires at least `4` hits (`0` disables). |
-| `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `10` | Sliding block window for cumulative hits (`0` = unbounded). Drops stale hits across long traces. |
+| `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape (raised to at least `4` below `--early-hard-hits-blocks` when enabled). |
+| `--early-hard-hits-blocks` (`SOPHIA_EARLY_HARD_HITS_BLOCKS`) | `0` | Optional block threshold below which verifier Hard Escape requires at least `4` hits (`0` disables). |
+| `--verifier-hit-cooldown` (`SOPHIA_VERIFIER_HIT_COOLDOWN`) | `3` | Cooldown blocks after a counted hit during which subsequent burst hits are ignored (`0` disables). |
+| `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `9` | Quiet-window block gap after the last counted hit that clears all cumulative hits (`0` = unbounded). |
 | `--min-blocks-before-hard` (`SOPHIA_MIN_BLOCKS_BEFORE_HARD`) | `0` | Optional hard suppression before N blocks (`0` = disabled by default). |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
 

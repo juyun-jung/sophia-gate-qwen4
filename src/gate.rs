@@ -111,6 +111,7 @@ pub struct GateOptions {
     pub verifier_soft_hits: usize,
     pub verifier_hard_hits: usize,
     pub verifier_hit_window: usize,
+    pub verifier_hit_cooldown: usize,
     pub min_blocks_before_hard: usize,
     pub early_hard_hits_blocks: usize,
     pub safetynet_revisit: usize,
@@ -136,6 +137,7 @@ impl GateOptions {
             verifier_soft_hits: cfg.verifier_soft_hits,
             verifier_hard_hits: cfg.verifier_hard_hits,
             verifier_hit_window: cfg.verifier_hit_window,
+            verifier_hit_cooldown: cfg.verifier_hit_cooldown,
             min_blocks_before_hard: cfg.min_blocks_before_hard,
             early_hard_hits_blocks: cfg.early_hard_hits_blocks,
             safetynet_revisit: cfg.safetynet_revisit,
@@ -162,9 +164,10 @@ impl Default for GateOptions {
             verifier_hit_threshold: 0.20,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
-            verifier_hit_window: 10,
+            verifier_hit_window: 9,
+            verifier_hit_cooldown: 3,
             min_blocks_before_hard: 0,
-            early_hard_hits_blocks: 20,
+            early_hard_hits_blocks: 0,
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
@@ -247,6 +250,22 @@ fn now_unix_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Carry over last_hit_at / last_hard_escape_at from the previous live-state
+/// snapshot so the statusline time persists across thinking restarts
+/// (until a new hit/hard escape, or 1h idle — enforced by the statusline).
+pub fn seed_event_times(gate: &mut TwoStageGate, path: &std::path::Path) {
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(h) = val.get("last_hit_at").and_then(|v| v.as_u64()) {
+                gate.last_hit_at = Some(h);
+            }
+            if let Some(e) = val.get("last_hard_escape_at").and_then(|v| v.as_u64()) {
+                gate.last_hard_escape_at = Some(e);
+            }
+        }
+    }
 }
 
 impl TwoStageGate {
@@ -737,13 +756,12 @@ impl TwoStageGate {
         }
         let rev82_w25: usize = self.recent_hit82.iter().filter(|&&h| h).count();
 
-        // Expire stale cumulative verifier hits outside the sliding block window
+        // Clear all cumulative verifier hits after a quiet gap exceeding verifier_hit_window
+        // since the most recent counted hit.
         if self.opts.verifier_hit_window > 0 {
-            while let Some(&front) = self.verifier_hit_indices.front() {
-                if index.saturating_sub(front) > self.opts.verifier_hit_window {
-                    self.verifier_hit_indices.pop_front();
-                } else {
-                    break;
+            if let Some(&last_hit) = self.verifier_hit_indices.back() {
+                if index.saturating_sub(last_hit) > self.opts.verifier_hit_window {
+                    self.verifier_hit_indices.clear();
                 }
             }
             self.verifier_hits = self.verifier_hit_indices.len();
@@ -793,7 +811,16 @@ impl TwoStageGate {
                         } else {
                             self.opts.verifier_hard_hits
                         };
-                        if !code_draft_exempt && p_loop >= self.opts.verifier_hit_threshold {
+                        let in_cooldown = self.opts.verifier_hit_cooldown > 0
+                            && self
+                                .verifier_hit_indices
+                                .back()
+                                .map(|&last| index.saturating_sub(last) <= self.opts.verifier_hit_cooldown)
+                                .unwrap_or(false);
+                        if !code_draft_exempt
+                            && !in_cooldown
+                            && p_loop >= self.opts.verifier_hit_threshold
+                        {
                             self.verifier_hit_indices.push_back(index);
                             self.verifier_hits = self.verifier_hit_indices.len();
                             self.last_hit_at = Some(now_unix_secs());
@@ -803,8 +830,10 @@ impl TwoStageGate {
                             ));
                         }
                         let hard_allowed = index >= self.opts.min_blocks_before_hard;
-                        let is_hard_hits =
-                            hard_allowed && !code_draft_exempt && self.verifier_hits >= effective_hard_hits;
+                        let is_hard_hits = hard_allowed
+                            && !code_draft_exempt
+                            && !in_cooldown
+                            && self.verifier_hits >= effective_hard_hits;
                         let is_hard_revisit = hard_allowed
                             && !code_draft_exempt
                             && rev82_w25 >= self.opts.safetynet_revisit
@@ -1746,6 +1775,7 @@ mod tests {
             stage1_revisit_min: 2,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
+            verifier_hit_cooldown: 0,
             ..GateOptions::default()
         });
 
@@ -1793,6 +1823,7 @@ mod tests {
             stage1_revisit_min: 2,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
+            verifier_hit_cooldown: 0,
             ..GateOptions::default()
         });
 
@@ -1934,6 +1965,7 @@ mod tests {
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
             verifier_hit_window: 5,
+            verifier_hit_cooldown: 0,
             ..GateOptions::default()
         });
         assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
@@ -1965,6 +1997,7 @@ mod tests {
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
             verifier_hit_window: 5,
+            verifier_hit_cooldown: 0,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             ..GateOptions::default()
@@ -2054,6 +2087,7 @@ mod tests {
             stage1_revisit_min: 2,
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
+            verifier_hit_cooldown: 0,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             ..GateOptions::default()
@@ -2085,6 +2119,7 @@ mod tests {
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
+            verifier_hit_cooldown: 0,
             min_blocks_before_hard: 8,
             early_hard_hits_blocks: 0,
             ..GateOptions::default()
@@ -2138,6 +2173,7 @@ mod tests {
             verifier_hit_threshold: 0.25,
             verifier_hard_hits: 3,
             verifier_hit_window: 10,
+            verifier_hit_cooldown: 0,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 20,
             safetynet_revisit: 99,
@@ -2469,6 +2505,7 @@ mod tests {
             stage1_revisit_min: 2,
             verifier_hit_threshold: 0.20,
             verifier_hard_hits: 3,
+            verifier_hit_cooldown: 0,
             early_hard_hits_blocks: 0,
             min_blocks_before_hard: 0,
             max_pivots: 0,
@@ -2507,6 +2544,7 @@ mod tests {
             stage1_revisit_min: 2,
             verifier_hit_threshold: 0.20,
             verifier_hard_hits: 3,
+            verifier_hit_cooldown: 0,
             early_hard_hits_blocks: 0,
             min_blocks_before_hard: 0,
             max_pivots: 0,
@@ -2743,5 +2781,115 @@ mod tests {
         assert_eq!(kept2.chars().count(), gate2.block_details[1].char_offset);
         assert!(!kept2.contains("draft_loop"));
         assert_eq!(count_fence_lines(kept2) % 2, 0);
+    }
+
+    #[test]
+    fn verifier_hit_cooldown_absorbs_burst_and_requires_spaced_hits() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.40; 20]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99, // disable streak safetynet so only hit counting triggers
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+        assert_eq!(gate.opts.verifier_hit_cooldown, 3);
+        assert_eq!(gate.opts.verifier_hit_window, 9);
+        assert_eq!(gate.opts.early_hard_hits_blocks, 0);
+
+        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
+        // Warm up block 0 and block 1 (rev=0, rev=1), then score blocks 2..11.
+        // Expected counted hits with C=3: b2 (1/3), b6 (2/3), b10 (3/3 -> HardEscape).
+        // Burst blocks b3..b5 and b7..b9 must be absorbed by cooldown.
+        assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
+        let mut escaped_at = None;
+        for step in 0..12 {
+            let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
+            if step == 3 {
+                // Finalized b2 (hit #1) and b3 (cooldown); still 1 hit
+                assert_eq!(gate.verifier_hits, 1, "b3 must be absorbed by C=3 cooldown");
+            }
+            if let GateDecision::HardEscape {
+                reason: TriggerReason::VerifierLoop { hits, safety_net, .. },
+                ..
+            } = d
+            {
+                assert_eq!(hits, 3);
+                assert!(!safety_net);
+                escaped_at = Some(gate.blocks.len().saturating_sub(1));
+                break;
+            }
+        }
+        assert_eq!(
+            gate.verifier_hit_indices.iter().copied().collect::<Vec<_>>(),
+            vec![2, 6, 10],
+            "cooldown=3 must space hits at b2, b6, b10"
+        );
+        assert_eq!(escaped_at, Some(10));
+    }
+
+    #[test]
+    fn verifier_hit_window_resets_all_hits_after_quiet_gap_from_last_hit() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.40; 20]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+
+        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
+        let fillers = [
+            "Wait, analyzing graph connectivity via BFS components and checking isolated vertices independently.\n",
+            "Actually, deriving dynamic programming transition equations over prefix sums modulo prime constants carefully.\n",
+            "Hmm, tracing matrix multiplication dimensions and verifying boundary indices along rows and columns.\n",
+            "Wait, evaluating binary search monotonic predicate on edge weights for minimum spanning tree constraints.\n",
+            "Actually, inspecting heap eviction order and memory footprint estimates under worst case input bounds.\n",
+            "Hmm, checking hash map collision behavior and integer overflow risks for large coordinate values.\n",
+            "Wait, verifying topological sort indegree updates when removing leaf nodes from the functional graph.\n",
+            "Actually, computing inclusion exclusion counts over prime factorizations with sieve precomputation tables.\n",
+            "Hmm, checking segment tree lazy propagation ordering across overlapping range updates carefully.\n",
+            "Wait, verifying bipartite matching augmenting paths inside the alternating BFS queue.\n",
+        ];
+
+        // Hit 1 at b2, cooldown b3..b5, Hit 2 at b6 (so front=2, back=6, hits=2).
+        assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
+        for _ in 0..7 {
+            assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        assert_eq!(gate.verifier_hit_indices.iter().copied().collect::<Vec<_>>(), vec![2, 6]);
+        assert_eq!(gate.verifier_hits, 2);
+
+        // Next 9 pushes finalize b7 (in cooldown) through b15: 15 - last_hit(6) == 9 (<= W=9), so hits stay intact.
+        for f in &fillers[..9] {
+            assert_eq!(gate.push_reasoning_with_verifier(f, &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        assert_eq!(gate.verifier_hits, 2, "quiet gap == 9 (<= W=9) from last hit must keep both hits");
+
+        // Next push finalizes b16: 16 - last_hit(6) == 10 > 9 -> clears ALL hits at once!
+        assert_eq!(gate.push_reasoning_with_verifier(fillers[9], &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.verifier_hits, 0, "quiet gap > 9 from last hit must clear all hits");
+        assert!(gate.verifier_hit_indices.is_empty());
+
+        // Subsequent loop block (b18) should restart at hit 1/3 (NOT 2/3 or 3/3).
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier("Hmm, end.", &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.verifier_hits, 1, "first hit after full reset must count as 1/3");
+        assert!(!gate.triggered);
     }
 }

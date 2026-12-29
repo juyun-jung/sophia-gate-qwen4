@@ -1001,6 +1001,7 @@ async fn run_gated_responses_stream(
     let oai_tools = template_payload.get("tools").cloned();
 
     let mut gate = TwoStageGate::new(GateOptions::from_config(&state.config));
+    crate::gate::seed_event_times(&mut gate, &state.config.live_state);
     let mut em = ResponsesEmitter::new(model.clone());
     let mut sse_buf: Vec<u8> = Vec::new();
     let mut byte_stream = upstream_resp.bytes_stream();
@@ -1746,6 +1747,7 @@ mod tests {
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
             verifier_hit_window: 30,
+            verifier_hit_cooldown: 0,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             safetynet_revisit: 10,

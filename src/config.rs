@@ -119,16 +119,20 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_VERIFIER_HARD_HITS", default_value_t = 3)]
     pub verifier_hard_hits: usize,
 
-    /// Sliding block window over which cumulative verifier hits are counted (0 = unbounded)
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 10)]
+    /// Quiet-window block gap after the last counted verifier hit that clears all hits (0 = unbounded)
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_WINDOW", default_value_t = 9)]
     pub verifier_hit_window: usize,
+
+    /// Cooldown blocks after a counted verifier hit during which subsequent hits are ignored (0 disables)
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_COOLDOWN", default_value_t = 3)]
+    pub verifier_hit_cooldown: usize,
 
     /// Minimum completed thought blocks required before loop/safetynet Hard Escape can fire (0 disables)
     #[arg(long, env = "SOPHIA_MIN_BLOCKS_BEFORE_HARD", default_value_t = 0)]
     pub min_blocks_before_hard: usize,
 
     /// Block index threshold below which verifier Hard Escape requires at least 4 hits (0 disables)
-    #[arg(long, env = "SOPHIA_EARLY_HARD_HITS_BLOCKS", default_value_t = 20)]
+    #[arg(long, env = "SOPHIA_EARLY_HARD_HITS_BLOCKS", default_value_t = 0)]
     pub early_hard_hits_blocks: usize,
 
     /// SafetyNet revisit count within history_window that forces Hard Escape (with min prob)
