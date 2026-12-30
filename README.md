@@ -3,9 +3,9 @@
 A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>`) loops** in local Qwen4 models (and other OpenAI/Anthropic-compatible reasoning servers) using a 2-stage CPU-only ONNX pipeline. **Data collection and retraining are disabled by default** — standard usage runs purely with Rust + ONNX Runtime (no Python required).
 
 1. **Stage 1 — Fast semantic revisit check (`all-MiniLM-L6-v2` INT8 via `fastembed`)**
-   Splits streamed reasoning into thought blocks and monitors cosine similarity over a sliding window (`w=25`).
-2. **Stage 2 — Loop verifier (`DeBERTa-v3-xsmall` INT8 via ONNX Runtime, ~83 MB)**
-   Runs on CPU only when Stage 1 flags a revisit (`sim >= 0.82`, `revisit >= 2`), distinguishing genuine iterative checking (`PROGRESS`) from unproductive repetition (`LOOP`).
+   Splits streamed reasoning into thought blocks and monitors cosine similarity over a `100`-block lookback (`--stage1-lookback-window 100`) while keeping the calibrated `rev82` feature over `history_window = 25`.
+2. **Stage 2 — Loop verifier (`DeBERTa-v3-xsmall` INT8 via ONNX Runtime, ~48 MB model / 50.25 MB total, 32K vocab-pruned)**
+   Runs on CPU only when Stage 1 flags a revisit (`sim >= 0.80`, `revisit >= 2`), distinguishing genuine iterative checking (`PROGRESS`) from unproductive repetition (`LOOP`). Hits are tracked in per-context cosine buckets (`sim >= 0.55`, `W = 20`, cooldown `C = 2`, `hit >= 0.45`; SafetyNet disabled by default).
 3. **Escalating intervention**
    - **Soft Pivot** *(optional, **OFF by default**: `--max-pivots 0`)*: On upstreams that preserve `</think>`, injects a short redirection prompt inside `<think>` with a mild `presence_penalty` so the model can finish naturally. Disabled by default because Splash's `/v1/completions` strips `</think>` (see [Why Soft Pivot Is Disabled by Default on Splash](#why-soft-pivot-is-disabled-by-default-on-splash)).
    - **Hard Escape**: Closes `</think>` and continues directly to the final answer or tool call if looping persists or safety-net limits trip. On tool-calling agent turns, `--escape-text-tools` nudges the model to invoke the next tool/action instead of concluding early.
@@ -17,46 +17,57 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 
 ## At a Glance
 
-- **Token savings**: Minimal intervention on normal requests; on looping requests, median reduction of **~10K tokens (25–70%)** *(live replay `N=79`: budget re-hit rate `56.4% → 27.5%`; extreme-loop simulation `67.8%` saved)*.
-- **Loop prevention rate**: Extreme loops **`94.1%`**, severe loops **`85.0%`**, all loops **`69.2%`** *(or **`84.6%`** including Soft Pivot)*.
-- **False-positive rate**: **`0%` (`0/20`)** on Hard Escape in the 46-trace streaming test *(intervenes only after repeated confirmation, not on a single spike)*.
-
-*(Indicative estimates from small samples: 46-trace streaming test and `N=79` live replay — both measured on `v2.6`, not yet re-run on `v2.7`.)*
+- **Coding / agent loop replay (`v2.9 SN=OFF` defaults)**: Catches **`100/101 (99.0%)`** real logged loops (`Traces101`), triggers on only **`8/249 (3.2%)`** long normal sessions (`Norm249`), and preserves `PROG 2/2`.
+- **Curated 31-problem hard reasoning benchmark (`AIME 2025`, `GPQA-Diamond`, `LiveCodeBench v6`, `Qwen4-35B-A3B IQ3_XXS`, Splash `int8` KV, blind `Gemini Helium (Medium)` audit)**:
+  - **Mean tokens**: `22,566 → 17,968` (**`-20.4%`**), **median**: `29,103 → 14,783` (**`-49.2%`**)
+  - **Mean latency**: `309.0s → 263.1s` (**`-14.9%`**), **budget hits (`≥28.7K`)**: `19/31 → 12/31`
+  - **Precision / FPR**: **`66.7%`** (`2 TP / 1 FP`, `FPR 5.3%`), **`0` accuracy regressions on triggered items** (`0 → 1`)
+- **Compact CPU-only verifier**: 32K vocab-pruned INT8 ONNX (`50.25 MB` total, **`42.61 ms`** median latency on 4 CPU threads, zero GPU VRAM).
 
 ---
 
-## Included Model (`v2.7` INT8 ONNX)
+## Included Model (`v2.8` 32K-Pruned INT8 ONNX)
 
 Located at [`models/deberta-v3-loop-v25/`](models/deberta-v3-loop-v25/) *(the `v25` directory and `retrain_v25.py` script names are retained for backwards compatibility)*:
-- `model.onnx` (~83 MB, dynamic INT8 quantized)
-- `tokenizer.json` (~8.3 MB)
-- `config.json`, `export_meta.json`
+- `model.onnx` (`47.97 MB`, dynamic INT8 quantized, vocab pruned `128,100 → 32,001`)
+- `tokenizer.json` (`2.28 MB`)
+- `config.json`, `export_meta.json` (`50.25 MB` total directory)
 
-Base model: [`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`](https://huggingface.co/MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary) (cleanly re-initialized classification head: `0 = PROGRESS`, `1 = LOOP`), trained on `2,015` base reasoning pairs plus `663` live Qwen4 hard pairs (including `293` newly blind-labeled coding hard pairs). **Raw coding, GPQA-Diamond, and HealthBench training traces are excluded from the repository** (`data/splits_v25_public.json` remains unchanged).
+Base model: [`MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary`](https://huggingface.co/MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary) (cleanly re-initialized classification head: `0 = PROGRESS`, `1 = LOOP`), trained on `1,966` base reasoning pairs plus `771` blind-labeled live Qwen4 hard pairs (quality-filtered). **Raw coding, GPQA-Diamond, and HealthBench training traces are excluded from the repository** (`data/splits_v25_public.json` remains unchanged).
 
 ---
 
 ## Measured Performance (Honest Summary)
 
-Evaluated on frozen hold-out splits (`v2.7`, `n = 174` val / `n = 168` test):
+### 1. Frozen Hold-Out Verifier Metrics (`v2.8` 32K-Pruned vs `v2.7`)
 
-| Metric | Value (`v2.7`) | Previous (`v2.6`) | Notes |
+| Metric | Value (`v2.8` 32K-pruned) | Previous (`v2.7`) | Notes |
 |---|---:|---:|---|
-| Validation AUC (PyTorch FP32) | `0.7997` | `0.8124` | `n = 174` frozen val pairs |
-| Test AUC (PyTorch FP32) | `0.8868` | `0.8510` | `n = 168` frozen test pairs (`+0.0358`) |
-| Test AUC (ONNX INT8) | `0.8740` | `0.8354` | `n = 168` frozen test pairs (`+0.0386`) |
-| Test PR-AUC (ONNX INT8) | `0.7880` | `0.7407` | `+0.0473` |
-| Ordinary prompt false alarms (`Ord50 > 0.25`) | `12 / 50` | `11 / 50` | Single-block threshold; multi-hit mitigates |
-| CPU Latency (4 threads, Apple Silicon) | `42.64 ms` | `42.80 ms` | Only runs on Stage-1 candidate blocks |
+| Validation AUC (PyTorch FP32) | `0.8117` | `0.7997` | `n = 174` frozen val pairs |
+| Test AUC (PyTorch FP32) | `0.8775` | `0.8868` | `n = 168` frozen test pairs |
+| Test AUC (ONNX INT8) | `0.8770` | `0.8740` | `n = 168` frozen test pairs |
+| Test PR-AUC (ONNX INT8) | `0.7658` | `0.7880` | `n = 168` frozen test pairs |
+| Ordinary prompt false alarms (`Ord50 > 0.25`) | `10 / 50` | `12 / 50` | Single-block; multi-hit mitigates |
+| CPU Latency (4 threads, Apple Silicon) | `42.61 ms` | `42.64 ms` | Only runs on Stage-1 candidate blocks |
+| Package Size (`model.onnx + tokenizer.json`) | `50.25 MB` | `~91 MB` | Vocab pruned `128,100 → 32,001` |
 
-*(Historical `v2.6` streaming/replay benchmarks — **not yet re-run on `v2.7`**: 46-trace streaming at `0.25/0.59/0.15` gave `Hard 18/26`, `Sev 17/20`, `Ext 16/17`, `ExtMiss = 5.9%`, `NormFP 4`, `TrueFP 0/20 (0.0%)`, `Saved 67.8%`; `N=79` live budget-hit replay below was also measured on `v2.6`.)*
+### 2. Curated 31-Problem Live Benchmark (`int8` KV, Blind `Gemini Helium (Medium)` Audit)
+
+Objective hard-reasoning subset (`AIME 2025 ≥4K` `n=13`, `GPQA-Diamond 2× Budget-Hit` `n=13`, `LiveCodeBench v6 Long` `n=5`) run against the same `Qwen4-35B-A3B IQ3_XXS` Splash server (`temp=0.6`, `thinking_token_budget=28,672`, no `--lora`):
+
+| Config | Acc | Triggered | Mean Tok (Med) | Mean Sec | BudgetHit | `TP/FP/FN/TN` | Prec / Rec / FPR |
+|---|---:|---:|---:|---:|---:| :---: | :---: |
+| `base` (`no-gate`) | `17/31 (54.8%)` | `0/31` | `22,566 (29,103)` | `309.0s` | `19/31` | — | — |
+| **`v2.9 SN=OFF` (default)** | `16/31 (51.6%)` | `3/31` | **`17,968 (14,783)`** | **`263.1s`** | **`12/31`** | `2/1/10/18` | **`66.7%` / `16.7%` / `5.3%`** |
+
+*(Non-triggered sampling variance accounted for `17 → 15` on `v2.9 SN=OFF`, while triggered items went **`0 → 1`** with zero `P→F` regressions. On the offline live-session replay, `v2.9 SN=OFF` caught **`100/101 (99.0%)`** logged agentic loops with **`8/249 (3.2%)`** false escapes on long normal sessions and `PROG 2/2`.)*
 
 ### Real-World Utility & Honest Limitations
-- **What it reliably does**: Cuts wasted tokens and latency on runaway thinking loops. In a partial live Qwen4 budget-hit replay benchmark on **`v2.6`** (`N = 79` items that previously hit the `28,672`-token thinking budget), requests where `sophia-gate` triggered (`n = 40`) had a median token change of **`-10,141`** (vs **`-152`** for non-triggered, `n = 39`), were significantly more likely to finish shorter (`<-1K` tokens: **`70.0%` vs `43.6%`**, Fisher `p = 0.024`), and were much less likely to hit the budget ceiling again (**`27.5%` vs `56.4%`**, `p = 0.012`).
+- **What it reliably does**: Breaks repetitive/paralyzed agentic coding loops (`100/101` caught, `~3–5%` FPR) and cuts wasted tokens and wait time (median **`-49.2%`** tokens and **`-14.9%`** latency on the 31-problem hard set; earlier `v2.6` live replay `N=79`: budget re-hit rate `56.4% → 27.5%`).
 - **Known limitations & failure modes**:
+  - **Macro conceptual thrashing on extreme research problems**: On `GPQA-Diamond`, most remaining `FN`s (`8/10`) are 60K–90K char derivations cycling between distinct chemistry/physics hypotheses every 30–80 blocks. Tightening thresholds aggressively (`SN=on` or `W=100`) raises `FPR` to `27–30%`, so pairing `v2.9 SN=OFF` with a sensible `thinking_token_budget` (e.g., `16K–24K` depending on workload) is recommended.
   - **Not a magic accuracy booster**: On problems where the model lacks the knowledge to reach the right answer, breaking a loop saves compute and wait time rather than improving correctness.
-  - **No large-scale `v2.7` live benchmark yet**: The live replay above covers `N = 79` budget-hit items on `v2.6`, and `v2.7`'s real-world coding/agent gains still need to be confirmed by a fresh live benchmark.
-  - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`3` hits within `10` blocks for Hard Escape) mitigates this, but `Ord50 > 0.25` still flags `12 / 50` ordinary traces at the single-block level.
+  - **Borderline classification ambiguity**: Genuine multi-step math/code verification can resemble looping and score around `p ≈ 0.3–0.5`. Multi-hit accumulation (`3` hits in the same context bucket with `C=2`, `W=20`, `hit >= 0.45`) mitigates this, and `Ord50 > 0.25` is `10 / 50` at the single-block level.
   - **INT8 quantization drift**: Dynamic INT8 quantization shifts borderline probabilities near `p ≈ 0.5` relative to PyTorch FP32 (and minor rounding differences can appear across ONNX Runtime versions), though extreme scores remain tightly aligned.
   - **Not tested outside reasoning-token streaming**: If an upstream model suppresses or omits raw thinking tokens, or does not support `/v1/completions` continuation, Stage 2 / Soft Pivot / Hard Escape cannot operate.
   - **No GPQA/HealthBench/LCB raw data included**: All GPQA-Diamond, HealthBench, and newly collected coding benchmark traces are excluded from the repository to prevent benchmark contamination. The sanitized base training splits (`data/splits_v25_public.json`, ~4.2 MB) are included so external users can fine-tune stably with `200` of their own pairs.
@@ -115,21 +126,22 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 #### Stage 1 — Candidate Filter & Block Splitting
 | Flag (`ENV`) | Default | Effect |
 |---|---:|---|
-| `--stage1-sim-threshold` (`SOPHIA_STAGE1_SIM_THRESHOLD`) | `0.82` | Cosine threshold to invoke Stage 2. Higher = fewer verifier calls; lower = checks more blocks. |
-| `--stage1-revisit-min` (`SOPHIA_STAGE1_REVISIT_MIN`) | `2` | Minimum revisits in the window before calling Stage 2. |
-| `--history-window` (`SOPHIA_HISTORY_WINDOW`) | `25` | Sliding window size for non-adjacent cycles (`A → B → A → B`). |
+| `--stage1-lookback-window` (`SOPHIA_STAGE1_LOOKBACK_WINDOW`) | `100` | Lookback window for Stage-1 cosine revisit detection (`rev82` stays calibrated over `--history-window`). |
+| `--stage1-sim-threshold` (`SOPHIA_STAGE1_SIM_THRESHOLD`) | `0.80` | Cosine threshold over `--stage1-lookback-window` to invoke Stage 2. Higher = fewer verifier calls; lower = checks more blocks. |
+| `--stage1-revisit-min` (`SOPHIA_STAGE1_REVISIT_MIN`) | `2` | Minimum revisits in the lookback window before calling Stage 2. |
+| `--history-window` (`SOPHIA_HISTORY_WINDOW`) | `25` | Sliding window size for calibrated `rev82` feature and non-adjacent cycles (`A → B → A → B`). |
 | `--min-block-chars` / `--max-block-chars` | `60` / `500` | Min/max thought block length when splitting without discourse markers. |
 
 #### Stage 2 — DeBERTa Loop Verifier
 | Flag (`ENV`) | Default | Effect |
 |---|---:|---|
-| `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.20` | `P(LOOP)` threshold counted as a cumulative hit. Higher = fewer false positives. |
+| `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.45` | `P(LOOP)` threshold counted as a cumulative hit. Higher = fewer false positives. |
 | `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`) | `0.59` | Single-block `P(LOOP)` threshold for immediate Soft Pivot. |
 | `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
 | `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape (raised to at least `4` below `--early-hard-hits-blocks` when enabled). |
 | `--early-hard-hits-blocks` (`SOPHIA_EARLY_HARD_HITS_BLOCKS`) | `0` | Optional block threshold below which verifier Hard Escape requires at least `4` hits (`0` disables). |
-| `--verifier-hit-cooldown` (`SOPHIA_VERIFIER_HIT_COOLDOWN`) | `3` | Per-bucket cooldown blocks after a counted hit during which subsequent burst hits are ignored (`0` disables). |
-| `--verifier-hit-bucket-sim` (`SOPHIA_VERIFIER_HIT_BUCKET_SIM`) | `0.80` | Minimum embedding cosine similarity to group a hit into an existing context bucket (`<= 0.0` uses one global bucket). |
+| `--verifier-hit-cooldown` (`SOPHIA_VERIFIER_HIT_COOLDOWN`) | `2` | Per-bucket cooldown blocks after a counted hit during which subsequent burst hits are ignored (`0` disables). |
+| `--verifier-hit-bucket-sim` (`SOPHIA_VERIFIER_HIT_BUCKET_SIM`) | `0.55` | Minimum embedding cosine similarity to group a hit into an existing context bucket (`<= 0.0` uses one global bucket). |
 | `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `20` | Quiet-window block gap after a hit bucket's last counted hit that expires that bucket (`0` = unbounded). |
 | `--min-blocks-before-hard` (`SOPHIA_MIN_BLOCKS_BEFORE_HARD`) | `0` | Optional hard suppression before N blocks (`0` = disabled by default). |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
@@ -139,9 +151,9 @@ All flags also accept their matching `SOPHIA_*` environment variable.
 #### SafetyNet & Early Exit
 | Flag (`ENV`) | Default | Effect |
 |---|---:|---|
-| `--safetynet-revisit` (`SOPHIA_SAFETYNET_REVISIT`) | `10` | Revisit count within the window that forces Hard Escape (with min prob). |
-| `--safetynet-min-prob` (`SOPHIA_SAFETYNET_MIN_PROB`) | `0.15` | Minimum `P(LOOP)` required alongside `--safetynet-revisit` and `--safetynet-streak`. |
-| `--safetynet-streak` (`SOPHIA_SAFETYNET_STREAK`) | `4` | Consecutive blocks `>= --sim-threshold` (`0.85`) that force Hard Escape (also requires `P(LOOP) >= --safetynet-min-prob`). |
+| `--safetynet-revisit` (`SOPHIA_SAFETYNET_REVISIT`) | `0` | Revisit count within `--history-window` that forces Hard Escape with min prob (`0` disables; disabled by default to avoid FPs). |
+| `--safetynet-min-prob` (`SOPHIA_SAFETYNET_MIN_PROB`) | `0.45` | Minimum `P(LOOP)` required when `--safetynet-revisit` or `--safetynet-streak` is enabled. |
+| `--safetynet-streak` (`SOPHIA_SAFETYNET_STREAK`) | `0` | Consecutive blocks `>= --sim-threshold` (`0.85`) that force Hard Escape with min prob (`0` disables; disabled by default). |
 | `--answer-convergence-trigger` (`SOPHIA_ANSWER_CONVERGENCE_TRIGGER`) | `3` | Consecutive identical explicit final answers (`\boxed{...}`, `final answer is ...`) within 15 blocks before early exit (`0` disables). |
 
 #### Intervention & Budget

@@ -1,7 +1,22 @@
 {
-  "updated_at": "2026-12-26T23:44:40.958904+00:00",
-  "pt_test_auc": 0.8868,
-  "onnx_test_auc": 0.874,
-  "cpu4t_med_ms": 42.64,
-  "live_labeled_total": 663
+  "updated_at": "2026-12-29T00:05:51.184623+00:00",
+  "device": "mps",
+  "train_sec": 1020.8,
+  "best_ep": 3,
+  "val_auc": 0.8117,
+  "pt_test_auc": 0.8775,
+  "pt_pr_auc": 0.7642,
+  "onnx_test_auc": 0.877,
+  "pr_auc": 0.7658,
+  "ord50_gt_025": 10,
+  "ord50_total": 50,
+  "pt_ord50_gt_025": 9,
+  "cpu4t_med_ms": 42.61,
+  "vocab_size": 32001,
+  "pruned_from": 128100,
+  "live_labeled_total": 771,
+  "base_train_count": 1966,
+  "onnx_mb": 47.97,
+  "tok_mb": 2.28,
+  "dir_total_mb": 50.25
 }

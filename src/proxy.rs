@@ -2109,6 +2109,7 @@ mod tests {
             no_verifier: true,
             verifier_model_dir: std::env::temp_dir(),
             verifier_threads: 1,
+            stage1_lookback_window: 100,
             stage1_sim_threshold: 0.82,
             stage1_revisit_min: 2,
             verifier_soft_threshold: 0.59,

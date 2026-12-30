@@ -95,11 +95,15 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_VERIFIER_THREADS", default_value_t = 4)]
     pub verifier_threads: usize,
 
-    /// Stage-1 cosine threshold over history_window (w=25) to invoke Stage-2 verifier
-    #[arg(long, env = "SOPHIA_STAGE1_SIM_THRESHOLD", default_value_t = 0.82)]
+    /// Stage-1 cosine lookback window for detecting long-cycle revisits (clamped >= history_window)
+    #[arg(long, env = "SOPHIA_STAGE1_LOOKBACK_WINDOW", default_value_t = 100)]
+    pub stage1_lookback_window: usize,
+
+    /// Stage-1 cosine threshold over stage1_lookback_window to invoke Stage-2 verifier
+    #[arg(long, env = "SOPHIA_STAGE1_SIM_THRESHOLD", default_value_t = 0.80)]
     pub stage1_sim_threshold: f32,
 
-    /// Stage-1 minimum revisit count (including current block) within history_window
+    /// Stage-1 minimum revisit count (including current block) within stage1_lookback_window
     #[arg(long, env = "SOPHIA_STAGE1_REVISIT_MIN", default_value_t = 2)]
     pub stage1_revisit_min: usize,
 
@@ -108,7 +112,7 @@ pub struct Config {
     pub verifier_soft_threshold: f32,
 
     /// Verifier P(LOOP) threshold counted as a cumulative hit
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_THRESHOLD", default_value_t = 0.20)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_THRESHOLD", default_value_t = 0.45)]
     pub verifier_hit_threshold: f32,
 
     /// Cumulative verifier hits required for Soft Pivot (if not already triggered by soft threshold)
@@ -124,7 +128,7 @@ pub struct Config {
     pub verifier_hit_window: usize,
 
     /// Per-bucket cooldown blocks after a counted verifier hit during which subsequent hits are ignored (0 disables)
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_COOLDOWN", default_value_t = 3)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_COOLDOWN", default_value_t = 2)]
     pub verifier_hit_cooldown: usize,
 
     /// Minimum embedding cosine similarity to group a verifier hit into an existing context bucket (<= 0.0 uses one global bucket)
@@ -139,16 +143,16 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_EARLY_HARD_HITS_BLOCKS", default_value_t = 0)]
     pub early_hard_hits_blocks: usize,
 
-    /// SafetyNet revisit count within history_window that forces Hard Escape (with min prob)
-    #[arg(long, env = "SOPHIA_SAFETYNET_REVISIT", default_value_t = 10)]
+    /// SafetyNet revisit count within history_window that forces Hard Escape (with min prob; 0 disables)
+    #[arg(long, env = "SOPHIA_SAFETYNET_REVISIT", default_value_t = 0)]
     pub safetynet_revisit: usize,
 
-    /// SafetyNet minimum verifier P(LOOP) required alongside safetynet_revisit
-    #[arg(long, env = "SOPHIA_SAFETYNET_MIN_PROB", default_value_t = 0.15)]
+    /// SafetyNet minimum verifier P(LOOP) required alongside safetynet_revisit and safetynet_streak
+    #[arg(long, env = "SOPHIA_SAFETYNET_MIN_PROB", default_value_t = 0.45)]
     pub safetynet_min_prob: f32,
 
-    /// SafetyNet w=10 consecutive sim_threshold streak that forces Hard Escape
-    #[arg(long, env = "SOPHIA_SAFETYNET_STREAK", default_value_t = 4)]
+    /// SafetyNet w=10 consecutive sim_threshold streak that forces Hard Escape (0 disables)
+    #[arg(long, env = "SOPHIA_SAFETYNET_STREAK", default_value_t = 0)]
     pub safetynet_streak: usize,
 
     /// Fallback max characters per thought block when no discourse marker appears

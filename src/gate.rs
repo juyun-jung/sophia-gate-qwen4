@@ -104,6 +104,7 @@ pub struct GateOptions {
     pub max_block_chars: usize,
     pub answer_convergence_trigger: usize,
     pub max_pivots: usize,
+    pub stage1_lookback_window: usize,
     pub stage1_sim_threshold: f32,
     pub stage1_revisit_min: usize,
     pub verifier_soft_threshold: f32,
@@ -131,6 +132,7 @@ impl GateOptions {
             max_block_chars: cfg.max_block_chars,
             answer_convergence_trigger: cfg.answer_convergence_trigger,
             max_pivots: cfg.max_pivots,
+            stage1_lookback_window: cfg.stage1_lookback_window,
             stage1_sim_threshold: cfg.stage1_sim_threshold,
             stage1_revisit_min: cfg.stage1_revisit_min,
             verifier_soft_threshold: cfg.verifier_soft_threshold,
@@ -160,20 +162,21 @@ impl Default for GateOptions {
             max_block_chars: 500,
             answer_convergence_trigger: 3,
             max_pivots: 0,
-            stage1_sim_threshold: 0.82,
+            stage1_lookback_window: 100,
+            stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
             verifier_soft_threshold: 0.59,
-            verifier_hit_threshold: 0.20,
+            verifier_hit_threshold: 0.45,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
             verifier_hit_window: 20,
-            verifier_hit_cooldown: 3,
+            verifier_hit_cooldown: 2,
             verifier_hit_bucket_sim: 0.55,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
-            safetynet_revisit: 10,
-            safetynet_min_prob: 0.15,
-            safetynet_streak: 4,
+            safetynet_revisit: 0,
+            safetynet_min_prob: 0.45,
+            safetynet_streak: 0,
             collect_hard_pairs: false,
         }
     }
@@ -229,6 +232,7 @@ pub struct TwoStageGate {
     pub block_details: Vec<BlockMeta>,
     recent_embeddings: VecDeque<(usize, Vec<f32>)>,
     recent_hit82: VecDeque<bool>,
+    recent_hit_look: VecDeque<bool>,
 
     pub same_state_streak: usize,
     pub verifier_hits: usize,
@@ -299,6 +303,7 @@ impl TwoStageGate {
             block_details: Vec::new(),
             recent_embeddings: VecDeque::new(),
             recent_hit82: VecDeque::new(),
+            recent_hit_look: VecDeque::new(),
             same_state_streak: 0,
             verifier_hits: 0,
             verifier_hit_indices: VecDeque::new(),
@@ -739,22 +744,33 @@ impl TwoStageGate {
             }
         }
 
-        // Compute sliding-window similarities:
-        // - w25 (up to opts.history_window) for Stage-1 revisit + max similarity
+        // Compute decoupled sliding-window similarities:
+        // - lookback (up to max(stage1_lookback_window, history_window)) for long-cycle Stage-1 triggering
+        // - w25 (last opts.history_window blocks) for calibrated DeBERTa `rev82_w25` feature (fixed 0.82 threshold)
         // - w10 (last 10 blocks) for same_state_streak (sim_threshold=0.85)
         // - sim_prev (cosine vs immediately preceding block index - 1)
-        // - rev82_w25 matches Python `sum(h82_w25[-25:])` over per-block max_sim_w25 >= stage1_sim_threshold
+        const REV82_SIM_THRESHOLD: f32 = 0.82;
+        let lookback_win = self
+            .opts
+            .stage1_lookback_window
+            .max(self.opts.history_window);
+        let mut max_sim_look: Option<f32> = None;
+        let mut matched_look: Option<usize> = None;
         let mut max_sim_w25: Option<f32> = None;
-        let mut matched_w25: Option<usize> = None;
         let mut max_sim_w10: Option<f32> = None;
         let mut sim_prev: f32 = 0.0;
-        let w10_skip = self.recent_embeddings.len().saturating_sub(10);
+        let n_rec = self.recent_embeddings.len();
+        let w25_skip = n_rec.saturating_sub(self.opts.history_window);
+        let w10_skip = n_rec.saturating_sub(10);
         if let Ok(emb) = embedder.embed(&block) {
             for (pos, (prev_idx, prev_emb)) in self.recent_embeddings.iter().enumerate() {
                 let sim = cosine_similarity(prev_emb, &emb);
-                if max_sim_w25.map(|m| sim > m).unwrap_or(true) {
+                if max_sim_look.map(|m| sim > m).unwrap_or(true) {
+                    max_sim_look = Some(sim);
+                    matched_look = Some(*prev_idx);
+                }
+                if pos >= w25_skip && max_sim_w25.map(|m| sim > m).unwrap_or(true) {
                     max_sim_w25 = Some(sim);
-                    matched_w25 = Some(*prev_idx);
                 }
                 if pos >= w10_skip && max_sim_w10.map(|m| sim > m).unwrap_or(true) {
                     max_sim_w10 = Some(sim);
@@ -772,18 +788,26 @@ impl TwoStageGate {
                 }
             }
             let hit82 = max_sim_w25
-                .map(|m| m >= self.opts.stage1_sim_threshold)
+                .map(|m| m >= REV82_SIM_THRESHOLD)
                 .unwrap_or(false);
             self.recent_hit82.push_back(hit82);
             while self.recent_hit82.len() > self.opts.history_window {
                 self.recent_hit82.pop_front();
             }
+            let hit_look = max_sim_look
+                .map(|m| m >= self.opts.stage1_sim_threshold)
+                .unwrap_or(false);
+            self.recent_hit_look.push_back(hit_look);
+            while self.recent_hit_look.len() > lookback_win {
+                self.recent_hit_look.pop_front();
+            }
             self.recent_embeddings.push_back((index, emb));
-            while self.recent_embeddings.len() > self.opts.history_window {
+            while self.recent_embeddings.len() > lookback_win {
                 self.recent_embeddings.pop_front();
             }
         }
         let rev82_w25: usize = self.recent_hit82.iter().filter(|&&h| h).count();
+        let rev_look: usize = self.recent_hit_look.iter().filter(|&&h| h).count();
 
         // Expire each context hit bucket independently after a quiet gap exceeding
         // verifier_hit_window since that bucket's most recent counted hit.
@@ -801,10 +825,10 @@ impl TwoStageGate {
         // Optional Stage-2 ONNX DeBERTa verifier (OptB-3Hit + SafetyNet)
         let mut verifier_prob: Option<f32> = None;
         let mut verifier_decision: Option<GateDecision> = None;
-        if let (Some(v), Some(sim), Some(m_idx)) = (verifier, max_sim_w25, matched_w25) {
+        if let (Some(v), Some(sim), Some(m_idx)) = (verifier, max_sim_look, matched_look) {
             if converged_reason.is_none()
                 && sim >= self.opts.stage1_sim_threshold
-                && rev82_w25 >= self.opts.stage1_revisit_min
+                && rev_look >= self.opts.stage1_revisit_min
             {
                 let matched_text = self.blocks.get(m_idx).map(|s| s.as_str()).unwrap_or("");
                 let prev2_text = if index >= 2 && index - 2 != m_idx {
@@ -938,10 +962,12 @@ impl TwoStageGate {
                                 .unwrap_or(false);
                         let is_hard_revisit = hard_allowed
                             && !code_draft_exempt
+                            && self.opts.safetynet_revisit > 0
                             && rev82_w25 >= self.opts.safetynet_revisit
                             && p_loop >= self.opts.safetynet_min_prob;
                         let is_hard_streak = hard_allowed
                             && !code_draft_exempt
+                            && self.opts.safetynet_streak > 0
                             && self.same_state_streak >= self.opts.safetynet_streak
                             && p_loop >= self.opts.safetynet_min_prob;
                         let mut action_taken = "continue";
@@ -1048,8 +1074,8 @@ impl TwoStageGate {
             index,
             char_offset,
             split_marker,
-            max_similarity: max_sim_w25,
-            matched_block: matched_w25,
+            max_similarity: max_sim_look,
+            matched_block: matched_look,
             extracted_answer,
             verifier_prob,
             text: block,
@@ -1070,7 +1096,7 @@ impl TwoStageGate {
         }
 
         // 3) Legacy cosine streak mode (when verifier is None)
-        if let (Some(sim), Some(m_idx)) = (max_sim_w10, matched_w25) {
+        if let (Some(sim), Some(m_idx)) = (max_sim_w10, matched_look) {
             if self.same_state_streak >= self.opts.streak_trigger {
                 let reason = TriggerReason::SemanticLoop {
                     similarity: sim,
@@ -1875,6 +1901,7 @@ mod tests {
             max_pivots: 1,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.25,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             verifier_hit_cooldown: 0,
@@ -1923,6 +1950,7 @@ mod tests {
             max_pivots: 1,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
+            verifier_hit_threshold: 0.25,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             verifier_hit_cooldown: 0,
@@ -2888,7 +2916,7 @@ mod tests {
     #[test]
     fn verifier_hit_cooldown_absorbs_burst_and_requires_spaced_hits() {
         let embedder = HeuristicEmbedder::new();
-        let verifier = SeqVerifier::new(vec![0.40; 20]);
+        let verifier = SeqVerifier::new(vec![0.65; 20]);
         let mut gate = TwoStageGate::new(GateOptions {
             sim_threshold: 0.99, // disable streak safetynet so only hit counting triggers
             min_block_chars: 60,
@@ -2898,26 +2926,32 @@ mod tests {
             max_pivots: 0,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
-            safetynet_revisit: 99,
-            safetynet_streak: 99,
+            safetynet_revisit: 0,
+            safetynet_streak: 0,
             ..GateOptions::default()
         });
-        assert_eq!(gate.opts.verifier_hit_cooldown, 3);
+        assert_eq!(gate.opts.stage1_lookback_window, 100);
+        assert!((gate.opts.stage1_sim_threshold - 0.80).abs() < 1e-6);
+        assert!((gate.opts.verifier_hit_threshold - 0.45).abs() < 1e-6);
+        assert!((gate.opts.safetynet_min_prob - 0.45).abs() < 1e-6);
+        assert_eq!(gate.opts.verifier_hit_cooldown, 2);
+        assert_eq!(gate.opts.safetynet_revisit, 0);
+        assert_eq!(gate.opts.safetynet_streak, 0);
         assert_eq!(gate.opts.verifier_hit_window, 20);
         assert!((gate.opts.verifier_hit_bucket_sim - 0.55).abs() < 1e-6);
         assert_eq!(gate.opts.early_hard_hits_blocks, 0);
 
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
-        // Warm up block 0 and block 1 (rev=0, rev=1), then score blocks 2..11.
-        // Expected counted hits with C=3: b2 (1/3), b6 (2/3), b10 (3/3 -> HardEscape).
-        // Burst blocks b3..b5 and b7..b9 must be absorbed by cooldown.
+        // Warm up block 0 and block 1 (rev=0, rev=1), then score blocks 2..9.
+        // Expected counted hits with C=2: b2 (1/3), b5 (2/3), b8 (3/3 -> HardEscape).
+        // Burst blocks b3..b4 and b6..b7 must be absorbed by cooldown.
         assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
         let mut escaped_at = None;
         for step in 0..12 {
             let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
             if step == 3 {
                 // Finalized b2 (hit #1) and b3 (cooldown); still 1 hit
-                assert_eq!(gate.verifier_hits, 1, "b3 must be absorbed by C=3 cooldown");
+                assert_eq!(gate.verifier_hits, 1, "b3 must be absorbed by C=2 cooldown");
             }
             if let GateDecision::HardEscape {
                 reason: TriggerReason::VerifierLoop { hits, safety_net, .. },
@@ -2932,16 +2966,16 @@ mod tests {
         }
         assert_eq!(
             gate.verifier_hit_indices.iter().copied().collect::<Vec<_>>(),
-            vec![2, 6, 10],
-            "cooldown=3 must space hits at b2, b6, b10"
+            vec![2, 5, 8],
+            "cooldown=2 must space hits at b2, b5, b8"
         );
-        assert_eq!(escaped_at, Some(10));
+        assert_eq!(escaped_at, Some(8));
     }
 
     #[test]
     fn verifier_hit_window_resets_all_hits_after_quiet_gap_from_last_hit() {
         let embedder = HeuristicEmbedder::new();
-        let verifier = SeqVerifier::new(vec![0.40; 20]);
+        let verifier = SeqVerifier::new(vec![0.65; 20]);
         let mut gate = TwoStageGate::new(GateOptions {
             sim_threshold: 0.99,
             min_block_chars: 60,
@@ -2952,6 +2986,7 @@ mod tests {
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
             verifier_hit_window: 9,
+            verifier_hit_cooldown: 3,
             safetynet_revisit: 99,
             safetynet_streak: 99,
             ..GateOptions::default()
@@ -3000,7 +3035,7 @@ mod tests {
     #[test]
     fn verifier_context_buckets_isolate_unrelated_hits_and_merge_same_context() {
         let embedder = HeuristicEmbedder::new();
-        let verifier = SeqVerifier::new(vec![0.45; 30]);
+        let verifier = SeqVerifier::new(vec![0.65; 30]);
         let mut gate = TwoStageGate::new(GateOptions {
             sim_threshold: 0.99,
             min_block_chars: 60,
@@ -3086,7 +3121,7 @@ mod tests {
     #[test]
     fn verifier_context_buckets_expire_independently_after_window_20() {
         let embedder = HeuristicEmbedder::new();
-        let verifier = SeqVerifier::new(vec![0.45; 30]);
+        let verifier = SeqVerifier::new(vec![0.65; 30]);
         let mut gate = TwoStageGate::new(GateOptions {
             sim_threshold: 0.99,
             min_block_chars: 60,
@@ -3096,6 +3131,7 @@ mod tests {
             max_pivots: 0,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 1, // allow single revisit to open bucket cleanly in test
+            verifier_hit_cooldown: 3,
             safetynet_revisit: 99,
             safetynet_streak: 99,
             ..GateOptions::default()
@@ -3147,6 +3183,96 @@ mod tests {
         assert_eq!(gate.verifier_hit_buckets.len(), 1, "expired topic_a bucket must be pruned");
         assert_eq!(gate.verifier_hits, 1, "surviving topic_b bucket must remain with 1 hit");
         assert_eq!(gate.verifier_hit_indices.iter().copied().collect::<Vec<_>>(), vec![topic_b_hit]);
+        assert!(!gate.triggered);
+    }
+
+    #[test]
+    fn stage1_long_lookback_detects_cycle_beyond_w25_while_keeping_rev82_calibrated() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.65; 20]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            sim_threshold: 0.99,
+            min_block_chars: 60,
+            history_window: 25,
+            stage1_lookback_window: 100,
+            stage1_sim_threshold: 0.80,
+            stage1_revisit_min: 2,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            safetynet_revisit: 99,
+            safetynet_streak: 99,
+            ..GateOptions::default()
+        });
+
+        let target = "Database connection pool timeout configuration retries exhausted waiting postgresql socket acquisition.\n";
+        let make_filler = |k: usize| -> String {
+            let p = match k % 3 {
+                0 => "Wait",
+                1 => "Actually",
+                _ => "Hmm",
+            };
+            format!("{p}, exploring independent module_{k} subsystem with unique symbol_{k} metric_{k} artifact_{k} verification.\n")
+        };
+
+        // Place target twice at b0 and b1, then insert 30 unrelated filler blocks (> history_window=25, < lookback=100).
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Wait, {target}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        assert_eq!(gate.push_reasoning_with_verifier(&format!("Actually, {target}"), &embedder, Some(&verifier)), GateDecision::Continue);
+        for k in 0..30 {
+            assert_eq!(gate.push_reasoning_with_verifier(&make_filler(k), &embedder, Some(&verifier)), GateDecision::Continue);
+        }
+        assert_eq!(gate.verifier_hits, 0, "unrelated fillers must not produce hits");
+        assert!(gate.recent_hit82.len() <= 25, "rev82_w25 buffer must remain bounded by history_window=25");
+        assert_eq!(gate.recent_hit82.iter().filter(|&&h| h).count(), 0, "calibrated rev82_w25 must have expired");
+        assert!(gate.recent_hit_look.iter().filter(|&&h| h).count() >= 1, "long lookback must retain earlier target revisit");
+
+        // Re-emitting target >25 blocks later (inside lookback=100) must now invoke Stage 2 and trigger HardEscape after 3 spaced hits (C=2).
+        let mut escaped = false;
+        let mut hit_count_seen = 0;
+        for step in 0..10 {
+            let d = gate.push_reasoning_with_verifier(&format!("Hmm, {target}"), &embedder, Some(&verifier));
+            hit_count_seen = hit_count_seen.max(gate.verifier_hits);
+            if step == 0 {
+                assert!(gate.recent_hit82.len() <= 25);
+            }
+            if matches!(
+                d,
+                GateDecision::HardEscape {
+                    reason: TriggerReason::VerifierLoop { hits: 3, safety_net: false, .. },
+                    ..
+                }
+            ) {
+                escaped = true;
+                break;
+            }
+        }
+        assert!(escaped, "long-cycle repeat inside lookback=100 must trigger HardEscape (max hits={hit_count_seen})");
+    }
+
+    #[test]
+    fn verifier_safetynet_disabled_when_zero() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.40; 25]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            safetynet_min_prob: 0.35,
+            ..GateOptions::default()
+        });
+        assert_eq!(gate.opts.safetynet_revisit, 0);
+        assert_eq!(gate.opts.safetynet_streak, 0);
+        assert!((gate.opts.verifier_hit_threshold - 0.45).abs() < 1e-6);
+
+        let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
+        assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
+        for _ in 0..14 {
+            let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
+            assert_eq!(d, GateDecision::Continue, "disabled safetynet must not fire when p=0.40 >= safetynet_min_prob=0.35 and < hit_th=0.45");
+        }
+        assert!(gate.same_state_streak >= 4, "streak must exceed legacy safetynet threshold");
+        assert!(gate.verifier_hits == 0, "p=0.40 < 0.45 must not record cumulative hits");
         assert!(!gate.triggered);
     }
 }
