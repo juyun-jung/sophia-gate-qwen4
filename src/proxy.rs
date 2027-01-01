@@ -608,6 +608,20 @@ pub(crate) fn reason_to_event(
             verifier_prob: None,
             injected_text,
         },
+        TriggerReason::MacroZlibLoop {
+            novelty, consec, ..
+        } => InterventionEvent {
+            kind: kind.to_string(),
+            reason: reason.kind_str().to_string(),
+            trigger_char_offset,
+            trigger_marker: None,
+            similarity: Some(*novelty),
+            streak: *consec,
+            matched_block: None,
+            converged_answer: None,
+            verifier_prob: None,
+            injected_text,
+        },
     }
 }
 
@@ -638,6 +652,11 @@ pub(crate) fn format_reason_brief(reason: &TriggerReason) -> String {
             tokens_used,
             budget,
         } => format!("thinking_budget={tokens_used}/{budget}"),
+        TriggerReason::MacroZlibLoop {
+            novelty,
+            consec,
+            chars,
+        } => format!("macro_zlib zn={novelty:.3}, consec={consec}, chars={chars}"),
     }
 }
 
@@ -2124,6 +2143,14 @@ mod tests {
             safetynet_revisit: 10,
             safetynet_min_prob: 0.15,
             safetynet_streak: 4,
+            novelty_guard_ntr: 0.0,
+            novelty_guard_sim: 0.92,
+            macro_zlib_threshold: 0.0,
+            macro_zlib_consec: 2,
+            macro_zlib_min_chars: 20_000,
+            macro_zlib_hist_chars: 30_000,
+            macro_zlib_tail_chars: 3_000,
+            macro_zlib_step_chars: 2_000,
             max_block_chars: 500,
             answer_convergence_trigger: 0,
             max_pivots,

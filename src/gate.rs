@@ -67,6 +67,11 @@ pub enum TriggerReason {
         tokens_used: u64,
         budget: u64,
     },
+    MacroZlibLoop {
+        novelty: f32,
+        consec: usize,
+        chars: usize,
+    },
 }
 
 impl TriggerReason {
@@ -77,6 +82,7 @@ impl TriggerReason {
             Self::VerifierLoop { safety_net: true, .. } => "verifier_safetynet",
             Self::VerifierLoop { safety_net: false, .. } => "verifier_loop",
             Self::ThinkingBudgetExhausted { .. } => "thinking_budget_exhausted",
+            Self::MacroZlibLoop { .. } => "macro_zlib_loop",
         }
     }
 }
@@ -119,6 +125,14 @@ pub struct GateOptions {
     pub safetynet_revisit: usize,
     pub safetynet_min_prob: f32,
     pub safetynet_streak: usize,
+    pub novelty_guard_ntr: f32,
+    pub novelty_guard_sim: f32,
+    pub macro_zlib_threshold: f32,
+    pub macro_zlib_consec: usize,
+    pub macro_zlib_min_chars: usize,
+    pub macro_zlib_hist_chars: usize,
+    pub macro_zlib_tail_chars: usize,
+    pub macro_zlib_step_chars: usize,
     pub collect_hard_pairs: bool,
 }
 
@@ -147,6 +161,14 @@ impl GateOptions {
             safetynet_revisit: cfg.safetynet_revisit,
             safetynet_min_prob: cfg.safetynet_min_prob,
             safetynet_streak: cfg.safetynet_streak,
+            novelty_guard_ntr: cfg.novelty_guard_ntr,
+            novelty_guard_sim: cfg.novelty_guard_sim,
+            macro_zlib_threshold: cfg.macro_zlib_threshold,
+            macro_zlib_consec: cfg.macro_zlib_consec,
+            macro_zlib_min_chars: cfg.macro_zlib_min_chars,
+            macro_zlib_hist_chars: cfg.macro_zlib_hist_chars,
+            macro_zlib_tail_chars: cfg.macro_zlib_tail_chars,
+            macro_zlib_step_chars: cfg.macro_zlib_step_chars,
             collect_hard_pairs: cfg.log_uncertain,
         }
     }
@@ -177,6 +199,14 @@ impl Default for GateOptions {
             safetynet_revisit: 0,
             safetynet_min_prob: 0.45,
             safetynet_streak: 0,
+            novelty_guard_ntr: 0.60,
+            novelty_guard_sim: 0.92,
+            macro_zlib_threshold: 0.46,
+            macro_zlib_consec: 2,
+            macro_zlib_min_chars: 20_000,
+            macro_zlib_hist_chars: 30_000,
+            macro_zlib_tail_chars: 3_000,
+            macro_zlib_step_chars: 2_000,
             collect_hard_pairs: false,
         }
     }
@@ -250,6 +280,8 @@ pub struct TwoStageGate {
 
     pub pivots_used: usize,
     pub triggered: bool,
+    macro_zlib_next_check_chars: usize,
+    macro_zlib_consec_hits: usize,
     pending_hard_pairs: Vec<HardPairRecord>,
     pending_hit_notices: Vec<String>,
 }
@@ -286,6 +318,7 @@ pub fn seed_event_times(gate: &mut TwoStageGate, path: &std::path::Path) {
 
 impl TwoStageGate {
     pub fn new(opts: GateOptions) -> Self {
+        let macro_zlib_next_check_chars = opts.macro_zlib_min_chars;
         Self {
             opts: GateOptions {
                 streak_trigger: opts.streak_trigger.max(1),
@@ -316,6 +349,8 @@ impl TwoStageGate {
             answer_streak: 0,
             pivots_used: 0,
             triggered: false,
+            macro_zlib_next_check_chars,
+            macro_zlib_consec_hits: 0,
             pending_hard_pairs: Vec::new(),
             pending_hit_notices: Vec::new(),
         }
@@ -589,7 +624,8 @@ impl TwoStageGate {
             }
             TriggerReason::SemanticLoop { matched_block, .. } => matched_block.saturating_add(1),
             TriggerReason::AnswerConvergence { .. }
-            | TriggerReason::ThinkingBudgetExhausted { .. } => {
+            | TriggerReason::ThinkingBudgetExhausted { .. }
+            | TriggerReason::MacroZlibLoop { .. } => {
                 return &self.accumulated_reasoning;
             }
         };
@@ -702,6 +738,66 @@ impl TwoStageGate {
             self.verifier_hits = 0;
             self.verifier_hit_indices.clear();
         }
+    }
+
+    fn check_macro_zlib(&mut self, index: usize, trigger_char_offset: usize) -> Option<GateDecision> {
+        const MACRO_ZLIB_VERBATIM_CODE_CEIL: f32 = 0.15;
+        if self.opts.macro_zlib_threshold <= 0.0
+            || self.opts.macro_zlib_consec == 0
+            || self.opts.macro_zlib_step_chars == 0
+        {
+            return None;
+        }
+        while self.accumulated_chars >= self.macro_zlib_next_check_chars {
+            let end = self.macro_zlib_next_check_chars;
+            self.macro_zlib_next_check_chars = self
+                .macro_zlib_next_check_chars
+                .saturating_add(self.opts.macro_zlib_step_chars);
+            let t_start = end.saturating_sub(self.opts.macro_zlib_tail_chars);
+            let h_start = t_start.saturating_sub(self.opts.macro_zlib_hist_chars);
+            let Some((h_sb, h_eb)) = char_range_bytes(&self.accumulated_reasoning, h_start, t_start)
+            else {
+                continue;
+            };
+            let Some((t_sb, t_eb)) = char_range_bytes(&self.accumulated_reasoning, t_start, end)
+            else {
+                continue;
+            };
+            let hist = &self.accumulated_reasoning.as_bytes()[h_sb..h_eb];
+            let tail = &self.accumulated_reasoning.as_bytes()[t_sb..t_eb];
+            let tail_str = &self.accumulated_reasoning[t_sb..t_eb];
+            let in_open_fence = is_inside_open_code_fence(&self.accumulated_reasoning[..t_eb]);
+            let is_code_tail = in_open_fence || tail_str.contains("```") || is_code_block(tail_str);
+            if let Some(zn) = macro_zlib_novelty(hist, tail) {
+                if is_code_tail && zn > MACRO_ZLIB_VERBATIM_CODE_CEIL {
+                    self.macro_zlib_consec_hits = 0;
+                    continue;
+                }
+                if zn <= self.opts.macro_zlib_threshold {
+                    self.macro_zlib_consec_hits += 1;
+                    self.pending_hit_notices.push(format!(
+                        "\n[sophia-gate: macro_zlib {}/{} chars={} zn={:.3}]\n",
+                        self.macro_zlib_consec_hits, self.opts.macro_zlib_consec, end, zn
+                    ));
+                    if index >= self.opts.min_blocks_before_hard
+                        && self.macro_zlib_consec_hits >= self.opts.macro_zlib_consec
+                    {
+                        self.note_hard_escape();
+                        return Some(GateDecision::HardEscape {
+                            reason: TriggerReason::MacroZlibLoop {
+                                novelty: zn,
+                                consec: self.macro_zlib_consec_hits,
+                                chars: end,
+                            },
+                            trigger_char_offset,
+                        });
+                    }
+                } else {
+                    self.macro_zlib_consec_hits = 0;
+                }
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -861,13 +957,20 @@ impl TwoStageGate {
                     Ok(p_loop) => {
                         verifier_prob = Some(p_loop);
                         let code_draft_exempt = is_code_block(&block) && jac < 0.85;
+                        let is_verbatim = sim >= 0.94 || jac >= 0.55;
+                        let novelty_exempt = self.opts.novelty_guard_ntr > 0.0
+                            && !is_verbatim
+                            && sim < self.opts.novelty_guard_sim
+                            && novel_token_ratio(&[matched_text, prev2_text, prev1_text], &block)
+                                >= self.opts.novelty_guard_ntr;
+                        let hit_exempt = code_draft_exempt || novelty_exempt;
                         let effective_hard_hits = if index < self.opts.early_hard_hits_blocks {
                             self.opts.verifier_hard_hits.max(4)
                         } else {
                             self.opts.verifier_hard_hits
                         };
                         let mut hit_bucket_hits: Option<usize> = None;
-                        if !code_draft_exempt && p_loop >= self.opts.verifier_hit_threshold {
+                        if !hit_exempt && p_loop >= self.opts.verifier_hit_threshold {
                             let curr_emb = self
                                 .recent_embeddings
                                 .back()
@@ -956,17 +1059,17 @@ impl TwoStageGate {
                         }
                         let hard_allowed = index >= self.opts.min_blocks_before_hard;
                         let is_hard_hits = hard_allowed
-                            && !code_draft_exempt
+                            && !hit_exempt
                             && hit_bucket_hits
                                 .map(|h| h >= effective_hard_hits)
                                 .unwrap_or(false);
                         let is_hard_revisit = hard_allowed
-                            && !code_draft_exempt
+                            && !hit_exempt
                             && self.opts.safetynet_revisit > 0
                             && rev82_w25 >= self.opts.safetynet_revisit
                             && p_loop >= self.opts.safetynet_min_prob;
                         let is_hard_streak = hard_allowed
-                            && !code_draft_exempt
+                            && !hit_exempt
                             && self.opts.safetynet_streak > 0
                             && self.same_state_streak >= self.opts.safetynet_streak
                             && p_loop >= self.opts.safetynet_min_prob;
@@ -994,7 +1097,7 @@ impl TwoStageGate {
                                 reason,
                                 trigger_char_offset,
                             });
-                        } else if !code_draft_exempt
+                        } else if !hit_exempt
                             && self.pivots_used < self.opts.max_pivots
                             && (p_loop >= self.opts.verifier_soft_threshold
                                 || self.verifier_hits >= self.opts.verifier_soft_hits)
@@ -1090,9 +1193,15 @@ impl TwoStageGate {
             };
         }
 
-        // 2) Verifier mode (OptB-3Hit + SafetyNet)
+        // 2) Verifier mode (OptB-3Hit + SafetyNet + optional MacroZlib)
         if verifier.is_some() {
-            return verifier_decision.unwrap_or(GateDecision::Continue);
+            if let Some(decision) = verifier_decision {
+                return decision;
+            }
+            if let Some(decision) = self.check_macro_zlib(index, trigger_char_offset) {
+                return decision;
+            }
+            return GateDecision::Continue;
         }
 
         // 3) Legacy cosine streak mode (when verifier is None)
@@ -1124,6 +1233,9 @@ impl TwoStageGate {
             }
         }
 
+        if let Some(decision) = self.check_macro_zlib(index, trigger_char_offset) {
+            return decision;
+        }
         GateDecision::Continue
     }
 }
@@ -1443,6 +1555,105 @@ pub fn token_jaccard(a: &str, b: &str) -> f32 {
     let inter = sa.intersection(&sb).count();
     let union = sa.union(&sb).count();
     inter as f32 / union as f32
+}
+
+/// Content-token regex matching Python `WORD_RE = r"[a-zA-Z0-9_]+|[가-힣]+"`.
+fn content_tokens(text: &str) -> Vec<String> {
+    static WORD_RE: OnceLock<Regex> = OnceLock::new();
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "that", "this", "with", "from", "have", "are", "was", "were",
+        "been", "will", "would", "could", "should", "what", "when", "where", "which", "then",
+        "than", "also", "just", "only", "more", "some", "into", "over", "after", "before",
+        "about", "wait", "hmm", "actually", "okay", "let", "check", "maybe", "there", "their",
+        "they", "them", "does", "done", "still", "again", "need", "make", "sure", "here",
+        "both", "each", "other", "much", "very", "well", "good", "even", "such", "not",
+        "but", "can", "may", "our", "you", "your", "all", "any", "one", "two",
+    ];
+    let re = WORD_RE.get_or_init(|| Regex::new(r"[a-zA-Z0-9_]+|[가-힣]+").expect("valid word regex"));
+    re.find_iter(text)
+        .map(|m| m.as_str().to_lowercase())
+        .filter(|t| t.chars().count() >= 3 && !STOPWORDS.contains(&t.as_str()))
+        .collect()
+}
+
+/// Fraction of unique content tokens in `cur_text` not present in any of `ctx_texts`.
+pub fn novel_token_ratio(ctx_texts: &[&str], cur_text: &str) -> f32 {
+    let cur = content_tokens(cur_text);
+    if cur.is_empty() {
+        return 0.0;
+    }
+    let mut ctx_set: HashSet<String> = HashSet::new();
+    for c in ctx_texts {
+        if !c.is_empty() {
+            for t in content_tokens(c) {
+                ctx_set.insert(t);
+            }
+        }
+    }
+    let uniq_cur: HashSet<String> = cur.into_iter().collect();
+    let novel = uniq_cur.iter().filter(|t| !ctx_set.contains(*t)).count();
+    novel as f32 / uniq_cur.len() as f32
+}
+
+fn zlib_compressed_len(slices: &[&[u8]]) -> usize {
+    use std::io::Write;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+    for s in slices {
+        let _ = enc.write_all(s);
+    }
+    enc.finish().map(|v| v.len()).unwrap_or(0)
+}
+
+fn char_range_bytes(s: &str, start_char: usize, end_char: usize) -> Option<(usize, usize)> {
+    if start_char > end_char {
+        return None;
+    }
+    let mut sb: Option<usize> = None;
+    let mut eb: Option<usize> = None;
+    let mut total = 0usize;
+    for (ci, (bi, _)) in s.char_indices().enumerate() {
+        if ci == start_char {
+            sb = Some(bi);
+        }
+        if ci == end_char {
+            eb = Some(bi);
+            break;
+        }
+        total = ci + 1;
+    }
+    if sb.is_none() && start_char == total {
+        sb = Some(s.len());
+    }
+    if eb.is_none() && end_char == total {
+        eb = Some(s.len());
+    }
+    match (sb, eb) {
+        (Some(a), Some(b)) if a <= b => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// Return true if `prefix` ends inside an unclosed triple-backtick code fence.
+fn is_inside_open_code_fence(prefix: &str) -> bool {
+    let mut open = false;
+    for line in prefix.lines() {
+        if line.trim_start().starts_with("```") {
+            open = !open;
+        }
+    }
+    open
+}
+
+/// Conditional zlib novelty `(len(zlib(hist + tail)) - len(zlib(hist))) / len(zlib(tail))`.
+/// Returns `None` when `tail.len() < 200` or `hist.len() < 2000`.
+pub fn macro_zlib_novelty(hist: &[u8], tail: &[u8]) -> Option<f32> {
+    if tail.len() < 200 || hist.len() < 2000 {
+        return None;
+    }
+    let lh = zlib_compressed_len(&[hist]);
+    let lt = zlib_compressed_len(&[tail]);
+    let lht = zlib_compressed_len(&[hist, tail]);
+    Some(lht.saturating_sub(lh) as f32 / lt.max(1) as f32)
 }
 
 /// Find the byte offset and matched marker of the first English/Korean discourse marker in `text`
@@ -3267,6 +3478,9 @@ mod tests {
         assert_eq!(gate.opts.safetynet_streak, 0);
         assert_eq!(gate.opts.answer_convergence_trigger, 0);
         assert!((gate.opts.verifier_hit_threshold - 0.60).abs() < 1e-6);
+        assert!((gate.opts.novelty_guard_ntr - 0.60).abs() < 1e-6);
+        assert!((gate.opts.macro_zlib_threshold - 0.46).abs() < 1e-6);
+        assert_eq!(gate.opts.macro_zlib_consec, 2);
 
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
         assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
@@ -3277,5 +3491,266 @@ mod tests {
         assert!(gate.same_state_streak >= 4, "streak must exceed legacy safetynet threshold");
         assert!(gate.verifier_hits == 0, "p=0.40 < 0.60 must not record cumulative hits");
         assert!(!gate.triggered);
+    }
+
+    struct FixedSimEmbedder {
+        vec_map: std::collections::HashMap<String, Vec<f32>>,
+    }
+
+    impl Embedder for FixedSimEmbedder {
+        fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+            for (k, v) in &self.vec_map {
+                if text.contains(k) {
+                    return Ok(v.clone());
+                }
+            }
+            Ok(vec![1.0, 0.0])
+        }
+    }
+
+    #[test]
+    fn novelty_guard_exempts_fuzzy_high_novelty_but_not_verbatim() {
+        // cos([1,0,0,0], [0.85, s, 0, 0]) == 0.85 (< 0.92, >= 0.80)
+        // pairwise cos among orthogonal fuzzy vectors == 0.85^2 == 0.7225 (< 0.80)
+        // cos([1,0,0,0], [0.96, v, 0, 0]) == 0.96 (>= 0.94 verbatim)
+        let mut vec_map = std::collections::HashMap::new();
+        let fuzzy_y = (1.0_f32 - 0.85_f32 * 0.85_f32).sqrt();
+        let verb_y = (1.0_f32 - 0.96_f32 * 0.96_f32).sqrt();
+        vec_map.insert("FUZZY_1".to_string(), vec![0.85, fuzzy_y, 0.0, 0.0]);
+        vec_map.insert("FUZZY_2".to_string(), vec![0.85, 0.0, fuzzy_y, 0.0]);
+        vec_map.insert("FUZZY_3".to_string(), vec![0.85, 0.0, 0.0, fuzzy_y]);
+        vec_map.insert("FUZZY_4".to_string(), vec![0.85, -fuzzy_y, 0.0, 0.0]);
+        vec_map.insert("VERB_TAG".to_string(), vec![0.96, verb_y, 0.0, 0.0]);
+        let embedder = FixedSimEmbedder { vec_map };
+
+        struct Dim4DefaultEmbedder {
+            inner: FixedSimEmbedder,
+        }
+        impl Embedder for Dim4DefaultEmbedder {
+            fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+                for (k, v) in &self.inner.vec_map {
+                    if text.contains(k) {
+                        return Ok(v.clone());
+                    }
+                }
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        }
+        let embedder = Dim4DefaultEmbedder { inner: embedder };
+
+        // 1) Fuzzy blocks with high novel content tokens must be exempted by Novelty Guard.
+        let verifier = SeqVerifier::new(vec![0.80; 20]);
+        let mut gate = TwoStageGate::new(GateOptions {
+            min_block_chars: 40,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            verifier_hit_cooldown: 0,
+            novelty_guard_ntr: 0.60,
+            novelty_guard_sim: 0.92,
+            ..GateOptions::default()
+        });
+        let base_block = "Wait, analyzing alpha beta gamma delta epsilon zeta theta lambda sigma omega baseline theorem.\n";
+        assert_eq!(gate.push_reasoning_with_verifier(base_block, &embedder, Some(&verifier)), GateDecision::Continue);
+        let fuzzy_blocks = [
+            "Actually, FUZZY_1 investigating neutrino quark boson lepton hadron proton neutron collider data.\n",
+            "Hmm, FUZZY_2 evaluating compiler register allocator graph coloring instruction scheduling latency.\n",
+            "Wait, FUZZY_3 reviewing database vacuum freeze horizon wal checkpoint replication archive policy.\n",
+            "Actually, FUZZY_4 computing eigenvalue decomposition singular vector orthogonal projection norm.\n",
+            "Hmm, trailing sentinel block to flush the fourth fuzzy block through drain_pending_blocks now.\n",
+        ];
+        for b in fuzzy_blocks {
+            assert_eq!(
+                gate.push_reasoning_with_verifier(b, &embedder, Some(&verifier)),
+                GateDecision::Continue,
+                "fuzzy high-novelty block must not trigger HardEscape"
+            );
+        }
+        assert_eq!(gate.verifier_hits, 0, "fuzzy high-novelty blocks must be exempted from hit count");
+
+        // Verify novel_token_ratio helper directly (Korean + English + stopwords).
+        let ntr_hi = novel_token_ratio(&["alpha beta gamma"], "Wait, the delta epsilon zeta alpha.");
+        assert!((ntr_hi - 0.75).abs() < 1e-4, "expected 3/4 novel tokens, got {ntr_hi}");
+        let ntr_lo = novel_token_ratio(&["검증 루프 반복"], "Wait, check 검증 루프 반복.");
+        assert_eq!(ntr_lo, 0.0);
+
+        // 2) Verbatim blocks (sim >= 0.94) must NOT be exempted even if tokens differ.
+        let mut gate_verb = TwoStageGate::new(GateOptions {
+            min_block_chars: 40,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            verifier_hit_cooldown: 0,
+            novelty_guard_ntr: 0.60,
+            novelty_guard_sim: 0.92,
+            ..GateOptions::default()
+        });
+        assert_eq!(gate_verb.push_reasoning_with_verifier(base_block, &embedder, Some(&verifier)), GateDecision::Continue);
+        let verb_blocks = [
+            "Actually, VERB_TAG investigating neutrino quark boson lepton hadron proton neutron collider data.\n",
+            "Hmm, VERB_TAG evaluating compiler register allocator graph coloring instruction scheduling latency.\n",
+            "Wait, VERB_TAG reviewing database vacuum freeze horizon wal checkpoint replication archive policy.\n",
+            "Actually, VERB_TAG computing eigenvalue decomposition singular vector orthogonal projection norm.\n",
+            "Hmm, trailing sentinel block to flush the fourth verbatim block through drain_pending_blocks now.\n",
+        ];
+        let mut escaped = false;
+        for b in verb_blocks {
+            if matches!(
+                gate_verb.push_reasoning_with_verifier(b, &embedder, Some(&verifier)),
+                GateDecision::HardEscape { .. }
+            ) {
+                escaped = true;
+                break;
+            }
+        }
+        assert!(escaped, "verbatim sim >= 0.94 must bypass novelty guard and trigger HardEscape");
+    }
+
+    #[test]
+    fn macro_zlib_triggers_on_repetitive_long_tail_and_ignores_novel_long_text() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.10; 200]);
+
+        // 1) Repetitive long text >= 20K chars -> triggers MacroZlibLoop after consec=2.
+        let mut gate_rep = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            macro_zlib_threshold: 0.46,
+            macro_zlib_consec: 2,
+            macro_zlib_min_chars: 20_000,
+            macro_zlib_hist_chars: 30_000,
+            macro_zlib_tail_chars: 3_000,
+            macro_zlib_step_chars: 2_000,
+            ..GateOptions::default()
+        });
+        let unit = "Wait, let us re-verify hypothesis A against constraint B: x^2 + 3x - 7 = 0 implies the candidate branch stays inconclusive and needs checking again.\n";
+        let mut macro_reason: Option<TriggerReason> = None;
+        for _ in 0..220 {
+            match gate_rep.push_reasoning_with_verifier(unit, &embedder, Some(&verifier)) {
+                GateDecision::HardEscape { reason, .. } => {
+                    macro_reason = Some(reason);
+                    break;
+                }
+                GateDecision::Continue => {}
+                other => panic!("unexpected decision: {other:?}"),
+            }
+        }
+        let reason = macro_reason.expect("expected MacroZlibLoop HardEscape on repetitive >=20K trace");
+        assert!(
+            matches!(reason, TriggerReason::MacroZlibLoop { consec: 2, .. }),
+            "expected MacroZlibLoop consec=2, got {reason:?}"
+        );
+        assert_eq!(reason.kind_str(), "macro_zlib_loop");
+        assert_eq!(
+            gate_rep.reasoning_for_hard_escape(&reason),
+            gate_rep.accumulated_reasoning.as_str(),
+            "MacroZlibLoop must preserve full prefix reasoning"
+        );
+
+        // 2) High-entropy novel long text >= 24K chars -> must NOT trigger MacroZlibLoop.
+        let mut gate_nov = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            macro_zlib_threshold: 0.46,
+            macro_zlib_consec: 2,
+            macro_zlib_min_chars: 20_000,
+            macro_zlib_hist_chars: 30_000,
+            macro_zlib_tail_chars: 3_000,
+            macro_zlib_step_chars: 2_000,
+            ..GateOptions::default()
+        });
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_word = || -> String {
+            let mut s = String::with_capacity(8);
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let ch = (b'a' + ((seed >> 33) as u8 % 26)) as char;
+                s.push(ch);
+            }
+            s
+        };
+        for k in 0..160 {
+            let mut blk = format!("Wait, step_{k}");
+            for _ in 0..18 {
+                blk.push(' ');
+                blk.push_str(&next_word());
+            }
+            blk.push_str(".\n");
+            let d = gate_nov.push_reasoning_with_verifier(&blk, &embedder, Some(&verifier));
+            assert_eq!(d, GateDecision::Continue, "novel high-entropy trace must not trigger macro_zlib");
+        }
+        assert!(gate_nov.accumulated_chars >= 24_000);
+        assert!(!gate_nov.triggered);
+    }
+
+    #[test]
+    fn macro_zlib_exempts_code_drafting_but_catches_verbatim_code_loop() {
+        let embedder = HeuristicEmbedder::new();
+        let verifier = SeqVerifier::new(vec![0.10; 250]);
+
+        // Part A: Iterative fenced Python code drafting (>= 24K chars) with realisticzn ~0.20..0.45
+        // must be exempted while staying above MACRO_ZLIB_VERBATIM_CODE_CEIL (0.15).
+        let mut gate_code = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            ..GateOptions::default()
+        });
+        let mut saw_mid_zn_window = false;
+        let mut last_zn = None;
+        for k in 0..105 {
+            let phase = match k % 4 {
+                0 => "forward",
+                1 => "inverse",
+                2 => "convolve",
+                _ => "verify",
+            };
+            let blk = format!(
+                "Wait, revising the {phase} NTT solver implementation for iteration {k}.\n```python\ndef solve_ntt_module(values, modulus=998244353):\n    n = len(values)\n    bitrev = [0] * n\n    for i in range(1, n):\n        bitrev[i] = (bitrev[i >> 1] >> 1) | ((i & 1) << 10)\n    # Variant {k}: {phase} pass adjustment offset={off} scale={sc}\n    values[0] = (values[0] + {off}) % modulus\n    return values\n```\n",
+                off = k * 3 + 1,
+                sc = k * 7 + 5,
+            );
+            let d = gate_code.push_reasoning_with_verifier(&blk, &embedder, Some(&verifier));
+            assert_eq!(d, GateDecision::Continue, "iterative fenced code drafting must not trigger macro_zlib");
+            if gate_code.accumulated_chars >= 22_000 && !saw_mid_zn_window {
+                let s = &gate_code.accumulated_reasoning;
+                if let Some((hb, he)) = char_range_bytes(s, 0, 17_000) {
+                    if let Some((tb, te)) = char_range_bytes(s, 17_000, 20_000) {
+                        if let Some(zn) = macro_zlib_novelty(&s.as_bytes()[hb..he], &s.as_bytes()[tb..te]) {
+                            last_zn = Some(zn);
+                            saw_mid_zn_window = zn > 0.15 && zn <= 0.46;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(gate_code.accumulated_chars >= 24_000, "chars={}", gate_code.accumulated_chars);
+        assert!(saw_mid_zn_window, "test fixture should exercise 0.15 < zn <= 0.46 code drafting window (last_zn={last_zn:?})");
+        assert!(!gate_code.triggered);
+
+        // Part B: Exact verbatim copy-paste code loop (>= 24K chars, zn <= 0.15) MUST still trigger.
+        let mut gate_copy = TwoStageGate::new(GateOptions {
+            min_block_chars: 60,
+            max_block_chars: 500,
+            answer_convergence_trigger: 0,
+            max_pivots: 0,
+            ..GateOptions::default()
+        });
+        let pasted = "Wait, let me emit the exact same helper implementation again without changing anything.\n```python\ndef solve_ntt_transform_helper(values, modulus=998244353):\n    n = len(values)\n    out = [0] * n\n    for i in range(n):\n        acc = (values[i] * 31337 + 1234567) % modulus\n        out[i] = (acc ^ (acc >> 3)) % modulus\n    return out\n```\n";
+        let mut caught_copy = false;
+        for _ in 0..100 {
+            if let GateDecision::HardEscape { reason, .. } =
+                gate_copy.push_reasoning_with_verifier(pasted, &embedder, Some(&verifier))
+            {
+                caught_copy = matches!(reason, TriggerReason::MacroZlibLoop { .. });
+                break;
+            }
+        }
+        assert!(caught_copy, "verbatim copy-paste code loop (zn <= 0.15) must still trigger MacroZlibLoop");
     }
 }

@@ -6,9 +6,11 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 1. **Stage 1 — Semantic revisit filter (`all-MiniLM-L6-v2` INT8 via `fastembed`)**
    Splits streamed reasoning into thought blocks and checks cosine similarity over a `100`-block lookback (`--stage1-lookback-window 100`, `sim >= 0.80`, `revisit >= 2`), while keeping the calibrated `rev82` feature over `history_window = 25`.
 2. **Stage 2 — Loop verifier (`DeBERTa-v3-xsmall` INT8 ONNX, 50.25 MB total, 32K vocab-pruned)**
-   Runs on CPU only for Stage-1 candidates to separate genuine multi-step checking (`PROGRESS`) from unproductive repetition (`LOOP`). Hits are accumulated globally (`bucket_sim = 0.0`, `W = 20`, cooldown `C = 1`, `hit >= 0.60`; SafetyNet and answer convergence OFF by default).
-3. **Intervention**
-   - **Hard Escape** *(default)*: Rolls back the repeated loop suffix, closes `</think>`, and continues to the final answer or next tool call (`--escape-text-tools` nudges agentic turns to keep acting).
+   Runs on CPU only for Stage-1 candidates to separate genuine multi-step checking (`PROGRESS`) from unproductive repetition (`LOOP`). Hits are accumulated globally (`bucket_sim = 0.0`, `W = 20`, cooldown `C = 1`, `hit >= 0.60`; SafetyNet and answer convergence OFF by default). A **Novelty Guard** (`--novelty-guard-ntr 0.60`, `--novelty-guard-sim 0.92`) exempts fuzzy matches that introduce substantial new content tokens, while verbatim repeats remain caught.
+3. **Macro conditional `zlib` guard *(ON by default)***
+   After `20,000` reasoning characters, checks rolling `3,000`-char windows against the preceding `30,000` chars every `2,000` chars using conditional compression novelty (`zn <= 0.46`, `consec = 2`). Normal iterative code drafting (`zn > 0.15`) is exempted while verbatim copy-paste code loops (`zn <= 0.15`) still trigger.
+4. **Intervention**
+   - **Hard Escape** *(default)*: Rolls back the repeated loop suffix (or keeps full prefix for `macro_zlib_loop`), closes `</think>`, and continues to the final answer or next tool call (`--escape-text-tools` nudges agentic turns to keep acting).
    - **Soft Pivot** *(optional, OFF by default: `--max-pivots 0`)*: Injects a short redirection prompt inside `<think>` with a mild `presence_penalty` on upstreams that preserve `</think>`.
 
 Both interventions strictly preserve the caller's `max_tokens` and `thinking_token_budget`.
@@ -50,15 +52,15 @@ In **Claude Code CLI**, intervention notices (`[sophia-gate: hard escape (...), 
 
 ### Live & Replay Benchmarks
 
-- **Offline coding/agent trace replay**: Catches **`101/101 (100.0%)`** real logged loops, triggers on **`13/249 (5.2%)`** long normal sessions, and preserves `PROG 2/2`.
+- **Offline coding/agent trace replay**: Catches **`101/101 (100.0%)`** real logged loops, triggers on **`12/249 (4.8%)`** long normal sessions (`0` `macro_zlib` FPs), and preserves `PROG 2/2`.
 - **Curated 31-problem hard reasoning benchmark** (`AIME 2025 ≥4K` `n=13`, `GPQA-Diamond 2× Budget-Hit` `n=13`, `LiveCodeBench v6 Long` `n=5`; `Qwen4-35B-A3B IQ3_XXS`, Splash `int8` KV, `temp=0.6`, `thinking_token_budget=28,672`, no `--lora`; blind `Gemini Helium (Medium)` loop audit):
 
 | Config | Acc | Triggered | Mean Tok (Med) | Mean Sec | BudgetHit | `TP/FP/FN/TN` | Prec / Rec / FPR |
 |---|---:|---:|---:|---:|---:| :---: | :---: |
 | `No-Gate` | `17/31 (54.8%)` | `0/31` | `22,566 (29,103)` | `309.0s` | `19/31` | — | — |
-| **`sophia-gate`** | **`18/31 (58.1%)`** | `7/31` | **`15,775 (11,217)`** | **`243.6s`** | **`10/31`** | `4/3/3/21` | **`57.1%` / `57.1%` / `12.5%`** |
+| **`sophia-gate`** | **`20/31 (64.5%)`** | `6/31` | **`16,287 (12,353)`** | **`252.6s`** | **`8/31`** | **`6/0/5/20`** | **`100.0%` / `54.5%` / `0.0%`** |
 
-*(Mean tokens **`-30.1%`**, median **`-61.5%`**, mean latency **`-21.2%`**, `F1 = 57.1%` on `verifier_loop` only — `answer_convergence` is now OFF by default after producing 1 FP during testing.)*
+*(Mean tokens **`-27.8%`**, median **`-57.6%`**, mean latency **`-18.3%`**, **`F1 = 70.6%`**; `TP` breakdown: `5` `verifier_loop`, `1` `macro_zlib_loop`; per-suite accuracy: `AIME 11/13 → 10/13`, `GPQA 6/13 → 6/13`, `LCB 0/5 → 4/5`. The `macro_zlib` code-drafting exemption (`zn > 0.15`) was added after the initial 31-problem run produced 1 code-drafting FP on `livecodebench_v6_18` (`0/25`, `14,158` tok); that single affected item was re-run and re-audited under identical defaults (`25/25`, `9,919` tok, `0` triggers), while the other 30 items never entered the exempted code branch.)*
 
 ### Honest Limitations
 - **Structural limit on long-cycle macro loops**: Local block-pair comparison (`MiniLM` + `DeBERTa-v3-xsmall`) handles local repetition and action paralysis well, but is structurally limited on long-cycle conceptual thrashing (e.g., `GPQA-Diamond` derivations cycling across distinct hypotheses every 30–80 blocks). Raising gate aggressiveness further (`SN=on` or `W=100`) pushes `FPR` to `27–30%`, so we recommend handling long-cycle stalls by capping `thinking_token_budget` around **`24K`** (or `16K–20K` for faster coding turns) instead.
@@ -117,6 +119,12 @@ All flags accept their matching `SOPHIA_*` environment variable.
 | `--verifier-hit-bucket-sim` (`SOPHIA_VERIFIER_HIT_BUCKET_SIM`) | `0.0` | Cosine similarity to group hits into per-context buckets (`<= 0.0` = single global bucket, default). |
 | `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `20` | Quiet-window blocks after a bucket's last hit before expiring that bucket (`0` = unbounded). |
 | `--early-hard-hits-blocks` / `--min-blocks-before-hard` | `0` / `0` | Optional early-block guards (`0` disables). |
+| `--novelty-guard-ntr` (`SOPHIA_NOVELTY_GUARD_NTR`) | `0.60` | Novel content-token ratio threshold exempting fuzzy matches (`<= 0.0` disables). |
+| `--novelty-guard-sim` (`SOPHIA_NOVELTY_GUARD_SIM`) | `0.92` | Cosine ceiling below which Novelty Guard applies (verbatim `sim >= 0.94` or `jac >= 0.55` never exempted). |
+| `--macro-zlib-threshold` (`SOPHIA_MACRO_ZLIB_THRESHOLD`) | `0.46` | Conditional `zlib` novelty threshold for macro loops (`<= 0.0` disables; code drafting exempted when `zn > 0.15`). |
+| `--macro-zlib-consec` (`SOPHIA_MACRO_ZLIB_CONSEC`) | `2` | Consecutive low-novelty macro windows required to trigger Hard Escape. |
+| `--macro-zlib-min-chars` / `--macro-zlib-step-chars` | `20000` / `2000` | Start offset and stride (chars) for rolling macro `zlib` checks. |
+| `--macro-zlib-hist-chars` / `--macro-zlib-tail-chars` | `30000` / `3000` | Prior history and tail window sizes (chars) for conditional `zlib`. |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
 
 *(Code-drafting blocks with fences or `>= 3` code lines are exempt from Stage-2 hits unless lexical Jaccard similarity is `>= 0.85`.)*

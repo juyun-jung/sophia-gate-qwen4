@@ -11,6 +11,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 fastembed = "4"
+flate2 = "1"
 futures = "0.3"
 ndarray = "0.16"
 ort = { version = "2.0.0-rc.9", default-features = false, features = ["ndarray"] }

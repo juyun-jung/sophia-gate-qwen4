@@ -155,6 +155,38 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_SAFETYNET_STREAK", default_value_t = 0)]
     pub safetynet_streak: usize,
 
+    /// Fuzzy-match novel content-token ratio threshold for Novelty Guard (<= 0.0 disables)
+    #[arg(long, env = "SOPHIA_NOVELTY_GUARD_NTR", default_value_t = 0.60)]
+    pub novelty_guard_ntr: f32,
+
+    /// Cosine similarity ceiling below which Novelty Guard applies (verbatim matches are never exempted)
+    #[arg(long, env = "SOPHIA_NOVELTY_GUARD_SIM", default_value_t = 0.92)]
+    pub novelty_guard_sim: f32,
+
+    /// Rolling conditional zlib novelty threshold for macro loop Hard Escape (<= 0.0 disables)
+    #[arg(long, env = "SOPHIA_MACRO_ZLIB_THRESHOLD", default_value_t = 0.46)]
+    pub macro_zlib_threshold: f32,
+
+    /// Consecutive low-novelty macro zlib windows required to trigger Hard Escape
+    #[arg(long, env = "SOPHIA_MACRO_ZLIB_CONSEC", default_value_t = 2)]
+    pub macro_zlib_consec: usize,
+
+    /// Minimum accumulated reasoning characters before macro zlib checks begin
+    #[arg(long, env = "SOPHIA_MACRO_ZLIB_MIN_CHARS", default_value_t = 20000)]
+    pub macro_zlib_min_chars: usize,
+
+    /// Prior history window size (in chars) for macro conditional zlib compression
+    #[arg(long, env = "SOPHIA_MACRO_ZLIB_HIST_CHARS", default_value_t = 30000)]
+    pub macro_zlib_hist_chars: usize,
+
+    /// Tail window size (in chars) for macro conditional zlib compression
+    #[arg(long, env = "SOPHIA_MACRO_ZLIB_TAIL_CHARS", default_value_t = 3000)]
+    pub macro_zlib_tail_chars: usize,
+
+    /// Stride (in chars) between consecutive macro conditional zlib checks
+    #[arg(long, env = "SOPHIA_MACRO_ZLIB_STEP_CHARS", default_value_t = 2000)]
+    pub macro_zlib_step_chars: usize,
+
     /// Fallback max characters per thought block when no discourse marker appears
     #[arg(long, env = "SOPHIA_MAX_BLOCK_CHARS", default_value_t = 500)]
     pub max_block_chars: usize,
