@@ -160,18 +160,18 @@ impl Default for GateOptions {
             min_block_chars: 40,
             history_window: 25,
             max_block_chars: 500,
-            answer_convergence_trigger: 3,
+            answer_convergence_trigger: 0,
             max_pivots: 0,
             stage1_lookback_window: 100,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
             verifier_soft_threshold: 0.59,
-            verifier_hit_threshold: 0.45,
+            verifier_hit_threshold: 0.60,
             verifier_soft_hits: 2,
             verifier_hard_hits: 3,
             verifier_hit_window: 20,
-            verifier_hit_cooldown: 2,
-            verifier_hit_bucket_sim: 0.55,
+            verifier_hit_cooldown: 1,
+            verifier_hit_bucket_sim: 0.0,
             min_blocks_before_hard: 0,
             early_hard_hits_blocks: 0,
             safetynet_revisit: 0,
@@ -2932,26 +2932,26 @@ mod tests {
         });
         assert_eq!(gate.opts.stage1_lookback_window, 100);
         assert!((gate.opts.stage1_sim_threshold - 0.80).abs() < 1e-6);
-        assert!((gate.opts.verifier_hit_threshold - 0.45).abs() < 1e-6);
+        assert!((gate.opts.verifier_hit_threshold - 0.60).abs() < 1e-6);
         assert!((gate.opts.safetynet_min_prob - 0.45).abs() < 1e-6);
-        assert_eq!(gate.opts.verifier_hit_cooldown, 2);
+        assert_eq!(gate.opts.verifier_hit_cooldown, 1);
         assert_eq!(gate.opts.safetynet_revisit, 0);
         assert_eq!(gate.opts.safetynet_streak, 0);
         assert_eq!(gate.opts.verifier_hit_window, 20);
-        assert!((gate.opts.verifier_hit_bucket_sim - 0.55).abs() < 1e-6);
+        assert!((gate.opts.verifier_hit_bucket_sim - 0.0).abs() < 1e-6);
         assert_eq!(gate.opts.early_hard_hits_blocks, 0);
 
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
-        // Warm up block 0 and block 1 (rev=0, rev=1), then score blocks 2..9.
-        // Expected counted hits with C=2: b2 (1/3), b5 (2/3), b8 (3/3 -> HardEscape).
-        // Burst blocks b3..b4 and b6..b7 must be absorbed by cooldown.
+        // Warm up block 0 and block 1 (rev=0, rev=1), then score blocks 2..7.
+        // Expected counted hits with C=1: b2 (1/3), b4 (2/3), b6 (3/3 -> HardEscape).
+        // Burst blocks b3 and b5 must be absorbed by cooldown.
         assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
         let mut escaped_at = None;
         for step in 0..12 {
             let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
             if step == 3 {
                 // Finalized b2 (hit #1) and b3 (cooldown); still 1 hit
-                assert_eq!(gate.verifier_hits, 1, "b3 must be absorbed by C=2 cooldown");
+                assert_eq!(gate.verifier_hits, 1, "b3 must be absorbed by C=1 cooldown");
             }
             if let GateDecision::HardEscape {
                 reason: TriggerReason::VerifierLoop { hits, safety_net, .. },
@@ -2966,10 +2966,10 @@ mod tests {
         }
         assert_eq!(
             gate.verifier_hit_indices.iter().copied().collect::<Vec<_>>(),
-            vec![2, 5, 8],
-            "cooldown=2 must space hits at b2, b5, b8"
+            vec![2, 4, 6],
+            "cooldown=1 must space hits at b2, b4, b6"
         );
-        assert_eq!(escaped_at, Some(8));
+        assert_eq!(escaped_at, Some(6));
     }
 
     #[test]
@@ -3045,6 +3045,7 @@ mod tests {
             max_pivots: 0,
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 2,
+            verifier_hit_bucket_sim: 0.55,
             safetynet_revisit: 99,
             safetynet_streak: 99,
             ..GateOptions::default()
@@ -3132,6 +3133,7 @@ mod tests {
             stage1_sim_threshold: 0.80,
             stage1_revisit_min: 1, // allow single revisit to open bucket cleanly in test
             verifier_hit_cooldown: 3,
+            verifier_hit_bucket_sim: 0.55,
             safetynet_revisit: 99,
             safetynet_streak: 99,
             ..GateOptions::default()
@@ -3263,16 +3265,17 @@ mod tests {
         });
         assert_eq!(gate.opts.safetynet_revisit, 0);
         assert_eq!(gate.opts.safetynet_streak, 0);
-        assert!((gate.opts.verifier_hit_threshold - 0.45).abs() < 1e-6);
+        assert_eq!(gate.opts.answer_convergence_trigger, 0);
+        assert!((gate.opts.verifier_hit_threshold - 0.60).abs() < 1e-6);
 
         let base = "Checking the exact same schema invariant and repeated reasoning assumption across blocks.\n";
         assert_eq!(gate.push_reasoning_with_verifier(base, &embedder, Some(&verifier)), GateDecision::Continue);
         for _ in 0..14 {
             let d = gate.push_reasoning_with_verifier(&format!("Wait, {base}"), &embedder, Some(&verifier));
-            assert_eq!(d, GateDecision::Continue, "disabled safetynet must not fire when p=0.40 >= safetynet_min_prob=0.35 and < hit_th=0.45");
+            assert_eq!(d, GateDecision::Continue, "disabled safetynet must not fire when p=0.40 >= safetynet_min_prob=0.35 and < hit_th=0.60");
         }
         assert!(gate.same_state_streak >= 4, "streak must exceed legacy safetynet threshold");
-        assert!(gate.verifier_hits == 0, "p=0.40 < 0.45 must not record cumulative hits");
+        assert!(gate.verifier_hits == 0, "p=0.40 < 0.60 must not record cumulative hits");
         assert!(!gate.triggered);
     }
 }

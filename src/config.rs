@@ -112,7 +112,7 @@ pub struct Config {
     pub verifier_soft_threshold: f32,
 
     /// Verifier P(LOOP) threshold counted as a cumulative hit
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_THRESHOLD", default_value_t = 0.45)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_THRESHOLD", default_value_t = 0.60)]
     pub verifier_hit_threshold: f32,
 
     /// Cumulative verifier hits required for Soft Pivot (if not already triggered by soft threshold)
@@ -128,11 +128,11 @@ pub struct Config {
     pub verifier_hit_window: usize,
 
     /// Per-bucket cooldown blocks after a counted verifier hit during which subsequent hits are ignored (0 disables)
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_COOLDOWN", default_value_t = 2)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_COOLDOWN", default_value_t = 1)]
     pub verifier_hit_cooldown: usize,
 
     /// Minimum embedding cosine similarity to group a verifier hit into an existing context bucket (<= 0.0 uses one global bucket)
-    #[arg(long, env = "SOPHIA_VERIFIER_HIT_BUCKET_SIM", default_value_t = 0.55)]
+    #[arg(long, env = "SOPHIA_VERIFIER_HIT_BUCKET_SIM", default_value_t = 0.0)]
     pub verifier_hit_bucket_sim: f32,
 
     /// Minimum completed thought blocks required before loop/safetynet Hard Escape can fire (0 disables)
@@ -160,7 +160,7 @@ pub struct Config {
     pub max_block_chars: usize,
 
     /// Consecutive identical extracted candidate answers to trigger early Hard Escape (0 disables)
-    #[arg(long, env = "SOPHIA_ANSWER_CONVERGENCE_TRIGGER", default_value_t = 3)]
+    #[arg(long, env = "SOPHIA_ANSWER_CONVERGENCE_TRIGGER", default_value_t = 0)]
     pub answer_convergence_trigger: usize,
 
     /// Maximum Soft Pivot interventions before escalating to Hard Escape

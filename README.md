@@ -6,7 +6,7 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
 1. **Stage 1 — Semantic revisit filter (`all-MiniLM-L6-v2` INT8 via `fastembed`)**
    Splits streamed reasoning into thought blocks and checks cosine similarity over a `100`-block lookback (`--stage1-lookback-window 100`, `sim >= 0.80`, `revisit >= 2`), while keeping the calibrated `rev82` feature over `history_window = 25`.
 2. **Stage 2 — Loop verifier (`DeBERTa-v3-xsmall` INT8 ONNX, 50.25 MB total, 32K vocab-pruned)**
-   Runs on CPU only for Stage-1 candidates to separate genuine multi-step checking (`PROGRESS`) from unproductive repetition (`LOOP`). Hits are accumulated in per-context cosine buckets (`sim >= 0.55`, `W = 20`, cooldown `C = 2`, `hit >= 0.45`; SafetyNet OFF by default).
+   Runs on CPU only for Stage-1 candidates to separate genuine multi-step checking (`PROGRESS`) from unproductive repetition (`LOOP`). Hits are accumulated globally (`bucket_sim = 0.0`, `W = 20`, cooldown `C = 1`, `hit >= 0.60`; SafetyNet and answer convergence OFF by default).
 3. **Intervention**
    - **Hard Escape** *(default)*: Rolls back the repeated loop suffix, closes `</think>`, and continues to the final answer or next tool call (`--escape-text-tools` nudges agentic turns to keep acting).
    - **Soft Pivot** *(optional, OFF by default: `--max-pivots 0`)*: Injects a short redirection prompt inside `<think>` with a mild `presence_penalty` on upstreams that preserve `</think>`.
@@ -50,18 +50,18 @@ In **Claude Code CLI**, intervention notices (`[sophia-gate: hard escape (...), 
 
 ### Live & Replay Benchmarks
 
-- **Offline coding/agent trace replay**: Catches **`100/101 (99.0%)`** real logged loops, triggers on **`8/249 (3.2%)`** long normal sessions, and preserves `PROG 2/2`.
+- **Offline coding/agent trace replay**: Catches **`101/101 (100.0%)`** real logged loops, triggers on **`13/249 (5.2%)`** long normal sessions, and preserves `PROG 2/2`.
 - **Curated 31-problem hard reasoning benchmark** (`AIME 2025 ≥4K` `n=13`, `GPQA-Diamond 2× Budget-Hit` `n=13`, `LiveCodeBench v6 Long` `n=5`; `Qwen4-35B-A3B IQ3_XXS`, Splash `int8` KV, `temp=0.6`, `thinking_token_budget=28,672`, no `--lora`; blind `Gemini Helium (Medium)` loop audit):
 
 | Config | Acc | Triggered | Mean Tok (Med) | Mean Sec | BudgetHit | `TP/FP/FN/TN` | Prec / Rec / FPR |
 |---|---:|---:|---:|---:|---:| :---: | :---: |
 | `No-Gate` | `17/31 (54.8%)` | `0/31` | `22,566 (29,103)` | `309.0s` | `19/31` | — | — |
-| **`sophia-gate`** | `16/31 (51.6%)` | `3/31` | **`17,968 (14,783)`** | **`263.1s`** | **`12/31`** | `2/1/10/18` | **`66.7%` / `16.7%` / `5.3%`** |
+| **`sophia-gate`** | **`18/31 (58.1%)`** | `7/31` | **`15,775 (11,217)`** | **`243.6s`** | **`10/31`** | `4/3/3/21` | **`57.1%` / `57.1%` / `12.5%`** |
 
-*(Mean tokens **`-20.4%`**, median **`-49.2%`**, mean latency **`-14.9%`**. Triggered items went **`0 → 1`** with zero `P→F` regressions; the `-1` total accuracy delta came from non-triggered sampling variance.)*
+*(Mean tokens **`-30.1%`**, median **`-61.5%`**, mean latency **`-21.2%`**, `F1 = 57.1%` on `verifier_loop` only — `answer_convergence` is now OFF by default after producing 1 FP during testing.)*
 
 ### Honest Limitations
-- **Structural limit on long-cycle macro loops**: Local block-pair comparison (`MiniLM` + `DeBERTa-v3-xsmall`) handles local repetition and action paralysis well, but is structurally limited on long-cycle conceptual thrashing (e.g., `GPQA-Diamond` derivations cycling across distinct hypotheses every 30–80 blocks, which account for `8/10` remaining `FN`s). Raising gate aggressiveness (`SN=on` or `W=100`) pushes `FPR` to `27–30%`, so we recommend handling long-cycle stalls by capping `thinking_token_budget` around **`24K`** (or `16K–20K` for faster coding turns) instead.
+- **Structural limit on long-cycle macro loops**: Local block-pair comparison (`MiniLM` + `DeBERTa-v3-xsmall`) handles local repetition and action paralysis well, but is structurally limited on long-cycle conceptual thrashing (e.g., `GPQA-Diamond` derivations cycling across distinct hypotheses every 30–80 blocks). Raising gate aggressiveness further (`SN=on` or `W=100`) pushes `FPR` to `27–30%`, so we recommend handling long-cycle stalls by capping `thinking_token_budget` around **`24K`** (or `16K–20K` for faster coding turns) instead.
 - **Not an accuracy booster**: On problems where the model lacks the knowledge to solve the task, breaking a loop saves compute and wait time rather than improving correctness.
 - **Requires raw reasoning tokens + `/v1/completions`**: If an upstream hides thinking tokens or lacks `/v1/completions` continuation, loop detection and escape cannot run.
 - **INT8 borderline drift**: Dynamic INT8 quantization shifts scores slightly near `p ≈ 0.5` relative to FP32, though extreme scores stay tightly aligned.
@@ -109,12 +109,12 @@ All flags accept their matching `SOPHIA_*` environment variable.
 ### Stage 2 — DeBERTa Loop Verifier
 | Flag (`ENV`) | Default | Effect |
 |---|---:|---|
-| `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.45` | `P(LOOP)` threshold counted as a cumulative hit. |
+| `--verifier-hit-threshold` (`SOPHIA_VERIFIER_HIT_THRESHOLD`) | `0.60` | `P(LOOP)` threshold counted as a cumulative hit. |
 | `--verifier-soft-threshold` (`SOPHIA_VERIFIER_SOFT_THRESHOLD`) | `0.59` | Single-block `P(LOOP)` threshold for immediate Soft Pivot. |
 | `--verifier-soft-hits` (`SOPHIA_VERIFIER_SOFT_HITS`) | `2` | Cumulative hits needed for Soft Pivot. |
 | `--verifier-hard-hits` (`SOPHIA_VERIFIER_HARD_HITS`) | `3` | Cumulative hits needed for Hard Escape (raised to `>= 4` below `--early-hard-hits-blocks` if enabled). |
-| `--verifier-hit-cooldown` (`SOPHIA_VERIFIER_HIT_COOLDOWN`) | `2` | Per-bucket cooldown blocks after a counted hit (`0` disables). |
-| `--verifier-hit-bucket-sim` (`SOPHIA_VERIFIER_HIT_BUCKET_SIM`) | `0.55` | Cosine similarity to group a hit into an existing context bucket (`<= 0.0` = single global bucket). |
+| `--verifier-hit-cooldown` (`SOPHIA_VERIFIER_HIT_COOLDOWN`) | `1` | Cooldown blocks after a counted hit (`0` disables). |
+| `--verifier-hit-bucket-sim` (`SOPHIA_VERIFIER_HIT_BUCKET_SIM`) | `0.0` | Cosine similarity to group hits into per-context buckets (`<= 0.0` = single global bucket, default). |
 | `--verifier-hit-window` (`SOPHIA_VERIFIER_HIT_WINDOW`) | `20` | Quiet-window blocks after a bucket's last hit before expiring that bucket (`0` = unbounded). |
 | `--early-hard-hits-blocks` / `--min-blocks-before-hard` | `0` / `0` | Optional early-block guards (`0` disables). |
 | `--verifier-threads` (`SOPHIA_VERIFIER_THREADS`) | `4` | CPU intra-op threads for ONNX Runtime. |
@@ -127,7 +127,7 @@ All flags accept their matching `SOPHIA_*` environment variable.
 | `--safetynet-revisit` (`SOPHIA_SAFETYNET_REVISIT`) | `0` | Window revisit count forcing Hard Escape (`0` disables; OFF by default to avoid FPs). |
 | `--safetynet-streak` (`SOPHIA_SAFETYNET_STREAK`) | `0` | Consecutive blocks `>= --sim-threshold` forcing Hard Escape (`0` disables; OFF by default). |
 | `--safetynet-min-prob` (`SOPHIA_SAFETYNET_MIN_PROB`) | `0.45` | Minimum `P(LOOP)` required when SafetyNet flags are enabled. |
-| `--answer-convergence-trigger` (`SOPHIA_ANSWER_CONVERGENCE_TRIGGER`) | `3` | Identical consecutive explicit answers (`\boxed{...}`, `final answer is ...`) within 15 blocks for early exit (`0` disables). |
+| `--answer-convergence-trigger` (`SOPHIA_ANSWER_CONVERGENCE_TRIGGER`) | `0` | Identical consecutive explicit answers (`\boxed{...}`, `final answer is ...`) within 15 blocks for early exit (`0` disables; OFF by default). |
 | `--max-pivots` (`SOPHIA_MAX_PIVOTS`) | `0` | Soft Pivots before Hard Escape (`0` recommended on Splash). |
 | `--pivot-presence-penalty` (`SOPHIA_PIVOT_PRESENCE_PENALTY`) | `0.25` | `presence_penalty` floor during Soft Pivot continuation. |
 | `--pivot-text` / `--escape-text` / `--escape-text-tools` | English default | Custom Soft Pivot, plain Hard Escape, and tool-turn Hard Escape continuation prompts. |
@@ -137,8 +137,8 @@ All flags accept their matching `SOPHIA_*` environment variable.
 
 ### Quick Presets
 ```bash
-# Conservative (fewer interruptions on hard math/coding)
---verifier-hit-threshold 0.60 --verifier-hit-cooldown 1
+# Conservative (enable per-context buckets, lower FPR ~5%)
+--verifier-hit-bucket-sim 0.55 --verifier-hit-cooldown 2 --verifier-hit-threshold 0.45
 
 # Aggressive (enable SafetyNet for maximum token/latency savings)
 --safetynet-revisit 10 --safetynet-streak 4 --safetynet-min-prob 0.45
