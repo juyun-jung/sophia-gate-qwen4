@@ -1,5 +1,6 @@
 mod anthropic;
 mod config;
+mod cross_turn;
 mod embedder;
 mod gate;
 mod logger;
@@ -73,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         client,
         live_tx,
         last_req: Arc::new(std::sync::Mutex::new(None)),
+        cross_turn: Arc::new(std::sync::Mutex::new(crate::cross_turn::CrossTurnState::default())),
     };
 
     let app = build_router(state);

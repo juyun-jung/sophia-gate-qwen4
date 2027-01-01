@@ -1775,6 +1775,12 @@ mod tests {
             escape_text_tools: "I have thought enough. Now I will invoke the next tool.\n</think>\n"
                 .to_string(),
             escape_max_tokens: 1024,
+            cross_turn_cleanup: true,
+            cross_turn_escalation: true,
+            cross_turn_topic_sim: 0.45,
+            cross_turn_pivot_text: "\n[Note: Previous attempts hit a reasoning loop on this same step. Do NOT repeat the prior hypothesis or re-verify the same assumption. Switch to a genuinely different approach, inspect new evidence, or simplify.]".to_string(),
+            escalated_escape_text: "Stop repeating this blocked reasoning. Briefly state the exact blocker or provide the best concise answer now.\n</think>\n".to_string(),
+            escalated_escape_text_tools: "Stop repeating this blocked approach. Do not retry the same step—either switch to a completely different tool/strategy right now or briefly report the exact blocker to the user.\n</think>\n".to_string(),
             log_path,
             log_all: false,
             log_uncertain: false,
@@ -1902,6 +1908,7 @@ mod tests {
             client: reqwest::Client::new(),
             live_tx: None,
             last_req: Arc::new(std::sync::Mutex::new(None)),
+            cross_turn: Arc::new(std::sync::Mutex::new(crate::cross_turn::CrossTurnState::default())),
         };
 
         let proxy_app = build_router(state);
@@ -1984,6 +1991,7 @@ mod tests {
             client: reqwest::Client::new(),
             live_tx: None,
             last_req: Arc::new(std::sync::Mutex::new(None)),
+            cross_turn: Arc::new(std::sync::Mutex::new(crate::cross_turn::CrossTurnState::default())),
         };
 
         let proxy_app = build_router(state);

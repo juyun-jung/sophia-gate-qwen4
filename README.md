@@ -9,8 +9,9 @@ A lightweight Rust streaming proxy that detects and breaks **reasoning (`<think>
    Runs on CPU only for Stage-1 candidates to separate genuine multi-step checking (`PROGRESS`) from unproductive repetition (`LOOP`). Hits are accumulated globally (`bucket_sim = 0.0`, `W = 20`, cooldown `C = 1`, `hit >= 0.60`; SafetyNet and answer convergence OFF by default). A **Novelty Guard** (`--novelty-guard-ntr 0.60`, `--novelty-guard-sim 0.92`) exempts fuzzy matches that introduce substantial new content tokens, while verbatim repeats remain caught.
 3. **Macro conditional `zlib` guard *(ON by default)***
    After `20,000` reasoning characters, checks rolling `3,000`-char windows against the preceding `30,000` chars every `2,000` chars using conditional compression novelty (`zn <= 0.46`, `consec = 2`). Normal iterative code drafting (`zn > 0.15`) is exempted while verbatim copy-paste code loops (`zn <= 0.15`) still trigger.
-4. **Intervention**
+4. **Intervention & Cross-Turn Escalation**
    - **Hard Escape** *(default)*: Rolls back the repeated loop suffix (or keeps full prefix for `macro_zlib_loop`), closes `</think>`, and continues to the final answer or next tool call (`--escape-text-tools` nudges agentic turns to keep acting).
+   - **Cross-Turn Cleanup & Escalation** *(default ON, no `presence_penalty`)*: Immediately after any loop-based Hard Escape, replayed poisoned loop tails and `[sophia-gate: ...]` notices are cleaned out of subsequent requests. After **2 consecutive same-context Hard Escapes** (`cos >= 0.45`), Turn 3 appends a short direction-change pivot to the last message; if Turn 3 still escapes, Turn 4+ strips all assistant thinking from the loop-start turn onward (localized KV invalidation) while keeping the pivot; if Turn 4+ still escapes, the entire current `<think>` is cleared with a forced strategy-switch/blocker-report escape.
    - **Soft Pivot** *(optional, OFF by default: `--max-pivots 0`)*: Injects a short redirection prompt inside `<think>` with a mild `presence_penalty` on upstreams that preserve `</think>`.
 
 Both interventions strictly preserve the caller's `max_tokens` and `thinking_token_budget`.
@@ -61,6 +62,16 @@ In **Claude Code CLI**, intervention notices (`[sophia-gate: hard escape (...), 
 | **`sophia-gate`** | **`20/31 (64.5%)`** | `6/31` | **`16,287 (12,353)`** | **`252.6s`** | **`8/31`** | **`6/0/5/20`** | **`100.0%` / `54.5%` / `0.0%`** |
 
 *(Mean tokens **`-27.8%`**, median **`-57.6%`**, mean latency **`-18.3%`**, **`F1 = 70.6%`**; `TP` breakdown: `5` `verifier_loop`, `1` `macro_zlib_loop`; per-suite accuracy: `AIME 11/13 → 10/13`, `GPQA 6/13 → 6/13`, `LCB 0/5 → 4/5`. The `macro_zlib` code-drafting exemption (`zn > 0.15`) was added after the initial 31-problem run produced 1 code-drafting FP on `livecodebench_v6_18` (`0/25`, `14,158` tok); that single affected item was re-run and re-audited under identical defaults (`25/25`, `9,919` tok, `0` triggers), while the other 30 items never entered the exempted code branch.)*
+
+- **Multi-turn agentic loop stress benchmark** (Anthropic `/v1/messages`, `4` scenarios: real SAT solver loop replay `S1` + 4-turn forced-loop `ST1–ST3` on `aime25_29`, `gpqa_diamond_28`, `gpqa_diamond_135`; Splash `int8` KV, `temp=0.6`, no `--lora`):
+
+| Config | Solved | Total Tok (vs `No-Gate`) | Total Sec (vs `No-Gate`) | Hard Escapes | Notes |
+|---|---:|---:|---:|---:|---|
+| `No-Gate` | `1/4` | `180,130` | `2,356.2s` | `0` | Repeated 14–17K tok stalls |
+| `sophia-gate` *(cross-turn OFF)* | `1/4` | `91,701 (-49.1%)` | `1,793.0s (-23.9%)` | `9` | Replays poisoned `<think>` & notices |
+| **`sophia-gate` *(default, ON)*** | **`2/4`** | **`50,352 (-72.0%)`** | **`1,097.8s (-53.4%)`** | `8` | **`-45.1%` tok / `-38.8%` sec vs OFF**; blind A/B `4W-3T-0L` |
+
+*(Across the two suites, Turn 3 pivot, Turn 4 loop-start `thinking` strip, Turn 4 full `<think>` clear, and 1st-escape-onward notice/tail cleanup all fired live with zero protocol errors. On `ST2` (`4/4` full turns in all arms): `62,889 → 14,753 → 13,148` tok with clean `end_turn` loop breakout.)*
 
 ### Honest Limitations
 - **Structural limit on long-cycle macro loops**: Local block-pair comparison (`MiniLM` + `DeBERTa-v3-xsmall`) handles local repetition and action paralysis well, but is structurally limited on long-cycle conceptual thrashing (e.g., `GPQA-Diamond` derivations cycling across distinct hypotheses every 30–80 blocks). Raising gate aggressiveness further (`SN=on` or `W=100`) pushes `FPR` to `27–30%`, so we recommend handling long-cycle stalls by capping `thinking_token_budget` around **`24K`** (or `16K–20K` for faster coding turns) instead.
@@ -139,6 +150,11 @@ All flags accept their matching `SOPHIA_*` environment variable.
 | `--max-pivots` (`SOPHIA_MAX_PIVOTS`) | `0` | Soft Pivots before Hard Escape (`0` recommended on Splash). |
 | `--pivot-presence-penalty` (`SOPHIA_PIVOT_PRESENCE_PENALTY`) | `0.25` | `presence_penalty` floor during Soft Pivot continuation. |
 | `--pivot-text` / `--escape-text` / `--escape-text-tools` | English default | Custom Soft Pivot, plain Hard Escape, and tool-turn Hard Escape continuation prompts. |
+| `--cross-turn-cleanup` (`SOPHIA_CROSS_TURN_CLEANUP`) | `true` | Replace replayed loop-tail thinking and strip `[sophia-gate: ...]` notices on subsequent turns. |
+| `--cross-turn-escalation` (`SOPHIA_CROSS_TURN_ESCALATION`) | `true` | Enable Turn-3 pivot and Turn-4+ history thinking strip + full current `<think>` clear (no `presence_penalty`). |
+| `--cross-turn-topic-sim` (`SOPHIA_CROSS_TURN_TOPIC_SIM`) | `0.45` | Cosine similarity threshold (max vs active escape chain) to treat consecutive Hard Escapes as the same context. |
+| `--cross-turn-pivot-text` | English default | Short direction-change instruction appended on Turn 3+ after 2 consecutive same-context Hard Escapes. |
+| `--escalated-escape-text` / `--escalated-escape-text-tools` | English default | Forced strategy-switch / blocker-report escape text used on 4th+ consecutive same-context Hard Escape. |
 | `--no-dynamic-budget` (`SOPHIA_DYNAMIC_BUDGET=false`) | auto-inject `true` | Disable automatic `thinking_token_budget` injection when omitted. |
 
 > **Why Soft Pivot is OFF by default on Splash:** Splash's `/v1/chat/completions` rejects assistant prefill, and `/v1/completions` strips special tokens (`</think>`, `<tool_call>`). Without `</think>` in the continuation stream, answers/tools stay trapped inside thinking. Hard Escape avoids this by appending `</think>\n` itself (and `src/tool_parser.rs` recovers stripped bare `<function=NAME>...</function>` calls using the declared tool whitelist).

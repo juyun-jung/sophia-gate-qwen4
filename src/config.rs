@@ -247,6 +247,52 @@ pub struct Config {
     #[arg(long, env = "SOPHIA_ESCAPE_MAX_TOKENS", default_value_t = 4096)]
     pub escape_max_tokens: u64,
 
+    /// Automatically replace replayed loop-tail thinking and strip proxy notices after Hard Escape
+    #[arg(
+        long,
+        env = "SOPHIA_CROSS_TURN_CLEANUP",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    pub cross_turn_cleanup: bool,
+
+    /// Enable cross-turn same-context loop escalation (Turn 3 pivot, Turn 4 history strip & full clear)
+    #[arg(
+        long,
+        env = "SOPHIA_CROSS_TURN_ESCALATION",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    pub cross_turn_escalation: bool,
+
+    /// Minimum embedding cosine similarity to treat consecutive Hard Escapes as the same context
+    #[arg(long, env = "SOPHIA_CROSS_TURN_TOPIC_SIM", default_value_t = 0.45)]
+    pub cross_turn_topic_sim: f32,
+
+    /// Short direction-change instruction appended on Turn 3+ after 2 consecutive same-context Hard Escapes
+    #[arg(
+        long,
+        env = "SOPHIA_CROSS_TURN_PIVOT_TEXT",
+        default_value = "\n[Note: Previous attempts hit a reasoning loop on this same step. Do NOT repeat the prior hypothesis or re-verify the same assumption. Switch to a genuinely different approach, inspect new evidence, or simplify.]"
+    )]
+    pub cross_turn_pivot_text: String,
+
+    /// Forced escape prefill used on 4th+ consecutive same-context Hard Escape (plain turns)
+    #[arg(
+        long,
+        env = "SOPHIA_ESCALATED_ESCAPE_TEXT",
+        default_value = "Stop repeating this blocked reasoning. Briefly state the exact blocker or provide the best concise answer now.\n</think>\n"
+    )]
+    pub escalated_escape_text: String,
+
+    /// Forced escape prefill used on 4th+ consecutive same-context Hard Escape (tool turns)
+    #[arg(
+        long,
+        env = "SOPHIA_ESCALATED_ESCAPE_TEXT_TOOLS",
+        default_value = "Stop repeating this blocked approach. Do not retry the same step—either switch to a completely different tool/strategy right now or briefly report the exact blocker to the user.\n</think>\n"
+    )]
+    pub escalated_escape_text_tools: String,
+
     /// JSONL trace log output path for Path-A LoRA training data collection
     #[arg(
         long,
@@ -326,6 +372,14 @@ impl Config {
             &self.escape_text_tools
         } else {
             &self.escape_text
+        }
+    }
+
+    pub fn escalated_escape_text_for(&self, has_tools: bool) -> &str {
+        if has_tools {
+            &self.escalated_escape_text_tools
+        } else {
+            &self.escalated_escape_text
         }
     }
 }

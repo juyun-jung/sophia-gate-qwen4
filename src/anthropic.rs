@@ -512,16 +512,38 @@ pub async fn handle_messages(
         }
     };
 
-    let out_body: Bytes = if force_visible_thinking(&mut parsed_body) {
-        Bytes::from(serde_json::to_vec(&parsed_body).unwrap_or_else(|_| body.to_vec()))
-    } else {
-        body
-    };
-
+    let visible_changed = force_visible_thinking(&mut parsed_body);
     let is_stream = parsed_body
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let turn_prep = if is_stream {
+        let prep = crate::cross_turn::prepare_request_for_turn(
+            &state.cross_turn,
+            &mut parsed_body,
+            crate::cross_turn::ApiDialect::Anthropic,
+            &state.config,
+        );
+        if prep.modified {
+            info!(
+                api = "anthropic",
+                prior_escapes = prep.prior_escapes,
+                cleaned_turns = prep.cleaned_turns_count,
+                stripped_history = prep.stripped_history_count,
+                injected_pivot = prep.injected_pivot,
+                "applied cross-turn thinking cleanup/escalation"
+            );
+        }
+        prep
+    } else {
+        crate::cross_turn::TurnPrepareResult::default()
+    };
+
+    let out_body: Bytes = if visible_changed || turn_prep.modified {
+        Bytes::from(serde_json::to_vec(&parsed_body).unwrap_or_else(|_| body.to_vec()))
+    } else {
+        body
+    };
 
     let upstream_url = format!(
         "{}/v1/messages",
@@ -581,6 +603,7 @@ pub async fn handle_messages(
         state,
         fwd_headers,
         parsed_body,
+        turn_prep,
         upstream_resp,
         tx,
     ));
@@ -760,6 +783,7 @@ async fn run_gated_anthropic_stream(
     state: AppState,
     fwd_headers: reqwest::header::HeaderMap,
     request_body: Value,
+    turn_prep: crate::cross_turn::TurnPrepareResult,
     upstream_resp: reqwest::Response,
     tx: mpsc::Sender<Result<Bytes, Infallible>>,
 ) {
@@ -929,6 +953,9 @@ async fn run_gated_anthropic_stream(
     drop(byte_stream);
 
     if pending_decision.is_none() || client_aborted {
+        if !client_aborted && !tx.is_closed() && pending_decision.is_none() {
+            crate::cross_turn::record_clean_turn(&state.cross_turn, turn_prep.conv_fingerprint);
+        }
         if live_header_sent {
             let _ = write_live_state_atomic(&state.config.live_state, &gate.live_snapshot(false)).await;
         }
@@ -1233,21 +1260,87 @@ async fn run_gated_anthropic_stream(
             } => {
                 let brief = format_reason_brief(&reason);
                 hard_escape_reason = Some(reason.kind_str().to_string());
-                info!(
-                    model = %model,
-                    api = "anthropic",
-                    reason = %reason.kind_str(),
-                    detail = %brief,
-                    "hard escape triggered; closing thinking block and finalizing"
-                );
-                let escape_text = state.config.escape_text_for(tools.is_some());
+                let is_loop_esc = crate::cross_turn::is_loop_escape_reason(&reason);
+                let esc_outcome = if is_loop_esc {
+                    let topic_text = crate::cross_turn::extract_escape_topic_text(&gate, &reason);
+                    let emb_clone = state.embedder.clone();
+                    let topic_emb = tokio::task::spawn_blocking(move || emb_clone.embed(&topic_text).ok())
+                        .await
+                        .ok()
+                        .flatten();
+                    Some(crate::cross_turn::record_hard_escape(
+                        &state.cross_turn,
+                        turn_prep.conv_fingerprint,
+                        turn_prep.entry_msg_len,
+                        topic_emb,
+                        &state.config,
+                    ))
+                } else {
+                    None
+                };
+                let clear_curr_think = esc_outcome
+                    .map(|o| o.clear_current_thinking)
+                    .unwrap_or(false);
+                let use_escalated_esc = esc_outcome
+                    .map(|o| o.use_escalated_escape)
+                    .unwrap_or(false);
+                let escape_text = if use_escalated_esc {
+                    state.config.escalated_escape_text_for(tools.is_some())
+                } else {
+                    state.config.escape_text_for(tools.is_some())
+                };
+                let reasoning_for_escape = if clear_curr_think {
+                    ""
+                } else {
+                    gate.reasoning_for_hard_escape(&reason)
+                };
+                if is_loop_esc && state.config.cross_turn_cleanup {
+                    crate::cross_turn::record_excised_thinking(
+                        &state.cross_turn,
+                        turn_prep.conv_fingerprint,
+                        turn_prep.entry_msg_len,
+                        &gate.accumulated_reasoning,
+                        reasoning_for_escape,
+                    );
+                }
+                let notice = if let Some(o) = esc_outcome {
+                    if o.clear_current_thinking {
+                        info!(
+                            model = %model,
+                            api = "anthropic",
+                            reason = %reason.kind_str(),
+                            detail = %brief,
+                            consecutive_escapes = o.consecutive_escapes,
+                            "escalated hard escape; clearing entire <think> and forcing strategy switch"
+                        );
+                        format!("\n[sophia-gate: hard escape #{n} ({brief}), clearing <think> and forcing strategy switch]\n", n = o.consecutive_escapes)
+                    } else {
+                        info!(
+                            model = %model,
+                            api = "anthropic",
+                            reason = %reason.kind_str(),
+                            detail = %brief,
+                            consecutive_escapes = o.consecutive_escapes,
+                            "hard escape triggered; closing thinking block and finalizing"
+                        );
+                        format!("\n[sophia-gate: hard escape ({brief}), finalizing]\n")
+                    }
+                } else {
+                    info!(
+                        model = %model,
+                        api = "anthropic",
+                        reason = %reason.kind_str(),
+                        detail = %brief,
+                        "hard escape triggered; closing thinking block and finalizing"
+                    );
+                    format!("\n[sophia-gate: hard escape ({brief}), finalizing]\n")
+                };
                 interventions.push(reason_to_event(
                     "hard_escape",
                     &reason,
                     trigger_char_offset,
                     escape_text.to_string(),
                 ));
-                let notice = format!("\n[sophia-gate: hard escape ({brief}), finalizing]\n");
                 live_emit(&state.live_tx, &notice);
                 if !emit_anthropic_thinking_delta(&tx, &mut thinking_idx, &mut next_block_idx, &notice).await {
                     client_aborted = true;
@@ -1258,13 +1351,13 @@ async fn run_gated_anthropic_stream(
                     break 'intervene;
                 }
 
-                let reasoning_for_escape = gate.reasoning_for_hard_escape(&reason);
                 if reasoning_for_escape.len() < gate.accumulated_reasoning.len() {
                     info!(
                         model = %model,
                         api = "anthropic",
                         kept_bytes = reasoning_for_escape.len(),
                         orig_bytes = gate.accumulated_reasoning.len(),
+                        cleared_all = clear_curr_think,
                         "KV rollback excised loop tail before HardEscape"
                     );
                 }
@@ -1593,6 +1686,12 @@ mod tests {
             escape_text: "I have already verified this step. Now I will finalize.\n</think>\n".to_string(),
             escape_text_tools: "I have thought enough. Now I will invoke the next tool.\n</think>\n".to_string(),
             escape_max_tokens: 1024,
+            cross_turn_cleanup: true,
+            cross_turn_escalation: true,
+            cross_turn_topic_sim: 0.45,
+            cross_turn_pivot_text: "\n[Note: Previous attempts hit a reasoning loop on this same step. Do NOT repeat the prior hypothesis or re-verify the same assumption. Switch to a genuinely different approach, inspect new evidence, or simplify.]".to_string(),
+            escalated_escape_text: "Stop repeating this blocked reasoning. Briefly state the exact blocker or provide the best concise answer now.\n</think>\n".to_string(),
+            escalated_escape_text_tools: "Stop repeating this blocked approach. Do not retry the same step—either switch to a completely different tool/strategy right now or briefly report the exact blocker to the user.\n</think>\n".to_string(),
             log_path: log_path.clone(),
             log_all: false,
             log_uncertain: false,
@@ -1610,6 +1709,7 @@ mod tests {
             client: reqwest::Client::new(),
             live_tx: None,
             last_req: Arc::new(std::sync::Mutex::new(None)),
+            cross_turn: Arc::new(std::sync::Mutex::new(crate::cross_turn::CrossTurnState::default())),
         };
 
         let proxy_app = build_router(state);
@@ -1846,6 +1946,12 @@ mod tests {
             escape_text_tools: "I have thought enough. Now I will invoke the next tool.\n</think>\n"
                 .to_string(),
             escape_max_tokens: 1024,
+            cross_turn_cleanup: true,
+            cross_turn_escalation: true,
+            cross_turn_topic_sim: 0.45,
+            cross_turn_pivot_text: "\n[Note: Previous attempts hit a reasoning loop on this same step. Do NOT repeat the prior hypothesis or re-verify the same assumption. Switch to a genuinely different approach, inspect new evidence, or simplify.]".to_string(),
+            escalated_escape_text: "Stop repeating this blocked reasoning. Briefly state the exact blocker or provide the best concise answer now.\n</think>\n".to_string(),
+            escalated_escape_text_tools: "Stop repeating this blocked approach. Do not retry the same step—either switch to a completely different tool/strategy right now or briefly report the exact blocker to the user.\n</think>\n".to_string(),
             log_path: log_path.clone(),
             log_all: false,
             log_uncertain: false,
@@ -1863,6 +1969,7 @@ mod tests {
             client: reqwest::Client::new(),
             live_tx: None,
             last_req: Arc::new(std::sync::Mutex::new(None)),
+            cross_turn: Arc::new(std::sync::Mutex::new(crate::cross_turn::CrossTurnState::default())),
         };
 
         let proxy_app = build_router(state);
@@ -2052,6 +2159,12 @@ mod tests {
             escape_text: "Finalizing.\n</think>\n".to_string(),
             escape_text_tools: "Finalizing.\n</think>\n".to_string(),
             escape_max_tokens: 1024,
+            cross_turn_cleanup: true,
+            cross_turn_escalation: true,
+            cross_turn_topic_sim: 0.45,
+            cross_turn_pivot_text: "\n[Note: Previous attempts hit a reasoning loop on this same step. Do NOT repeat the prior hypothesis or re-verify the same assumption. Switch to a genuinely different approach, inspect new evidence, or simplify.]".to_string(),
+            escalated_escape_text: "Stop repeating this blocked reasoning. Briefly state the exact blocker or provide the best concise answer now.\n</think>\n".to_string(),
+            escalated_escape_text_tools: "Stop repeating this blocked approach. Do not retry the same step—either switch to a completely different tool/strategy right now or briefly report the exact blocker to the user.\n</think>\n".to_string(),
             log_path: log_path.clone(),
             log_all: false,
             log_uncertain: false,
@@ -2068,6 +2181,7 @@ mod tests {
             client: reqwest::Client::new(),
             live_tx: None,
             last_req: Arc::new(std::sync::Mutex::new(None)),
+            cross_turn: Arc::new(std::sync::Mutex::new(crate::cross_turn::CrossTurnState::default())),
         };
 
         let proxy_app = build_router(state);
